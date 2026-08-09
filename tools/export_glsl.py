@@ -15,15 +15,18 @@ Two emitters, chosen automatically:
 
 - Compute (default when applicable): one compute pass per conv layer, with
   the feature map's ceil(C/4) vec4 groups packed spatially into a single
-  texture and the input tile staged through workgroup shared memory, using
-  fp16 arithmetic where available. This follows the approach of ArtCNN
-  (https://github.com/Artoriuz/ArtCNN, MIT) and needs vo=gpu-next or
-  vo=gpu with OpenGL 4.3+/Vulkan. Used for graphs whose convs all run at
-  input resolution with <= 64 channels (all DIS2 graphs, 1x DIS graphs).
-  Weights are stored as an fp16 //!TEXTURE data block (RAVU-style), ~4 hex
-  chars per weight; on gpu-next the arithmetic is fp16 anyway, so nothing
-  is lost. --inline-weights embeds them as fp32 GLSL constants instead
-  (ArtCNN-style, ~3.5x larger file, bit-exact fp32 weights).
+  texture and the input tile staged through workgroup shared memory. This
+  follows the approach of ArtCNN (https://github.com/Artoriuz/ArtCNN, MIT)
+  and needs vo=gpu-next or vo=gpu with OpenGL 4.3+/Vulkan. Used for graphs
+  whose convs all run at input resolution with <= 64 channels (all DIS2
+  graphs, 1x DIS graphs). Weights are stored as an fp16 //!TEXTURE data
+  block (RAVU-style), ~4 hex chars per weight; intermediates are fp16 FBOs
+  anyway, so nothing is lost. --inline-weights embeds them as fp32 GLSL
+  constants instead (ArtCNN-style, ~3.5x larger file, bit-exact weights;
+  note that mpv's d3d11 backend compiles large inline shaders extremely
+  slowly). Arithmetic is fp32 by default; --fp16-math emits ArtCNN-style
+  f16 types, which are faster under Vulkan but WRONG on mpv's d3d11
+  backend (the Windows default) due to the SPIR-V -> HLSL translation.
 
 - Fragment (fallback, or --legacy): one pass per 4 output channels. Works
   everywhere mpv user shaders work; needed for graphs with high-resolution
@@ -494,6 +497,10 @@ class ShaderBuilder:
 # https://github.com/Artoriuz/ArtCNN
 # =============================================================================
 
+# fp16 arithmetic types (ArtCNN-style). Verified correct on gpu-next/Vulkan,
+# but MISCOMPILES on gpu-next/d3d11 (mpv's Windows default): the
+# SPIR-V -> HLSL -> FXC path maps float16_t to SM5 min16float, which produces
+# wrong results for this code. Only emitted with --fp16-math.
 F16_PRELUDE = """#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #\tdefine V4 f16vec4
@@ -504,6 +511,14 @@ F16_PRELUDE = """#extension GL_EXT_shader_explicit_arithmetic_types_float16 : en
 #\tdefine M4 mat4
 #\tdefine F float
 #endif
+"""
+
+# Default: plain fp32 arithmetic, correct on every backend. Intermediate
+# textures are still fp16 (mpv's FBO format), as is the weights texture, so
+# the bandwidth/size wins are unaffected.
+FP32_PRELUDE = """#define V4 vec4
+#define M4 mat4
+#define F float
 """
 
 
@@ -541,8 +556,9 @@ class WeightStore:
         return base
 
     def index_macro(self) -> str:
+        # //!TEXTURE binds expose the bare sampler name (no _raw/_tex macros).
         return (f"#define wat(i) ivec2((i) % {self.WIDTH}, (i) / {self.WIDTH})\n"
-                f"#define wtex(i) V4(texelFetch({self.NAME}_raw, wat(i), 0))\n")
+                f"#define wtex(i) V4(texelFetch({self.NAME}, wat(i), 0))\n")
 
     def texture_block(self) -> str:
         n = len(self.texels)
@@ -558,13 +574,15 @@ class WeightStore:
 
 class ComputePassBuilder:
     def __init__(self, model_name: str, hook: str, scale: int, precision: Optional[int],
-                 source: str, weights: Optional[WeightStore] = None):
+                 source: str, weights: Optional[WeightStore] = None,
+                 fp16_math: bool = False):
         self.model_name = model_name
         self.hook = hook            # 'LUMA' or 'MAIN'
         self.scale = scale          # network scale (for WHEN / final pass size)
         self.precision = precision
         self.source = source
         self.weights = weights      # None -> ArtCNN-style inline constants
+        self.prelude = F16_PRELUDE if fp16_math else FP32_PRELUDE
         self.passes: List[str] = []
 
         if scale > 1:
@@ -687,7 +705,7 @@ class ComputePassBuilder:
         save = None if is_output else out_name
         size_mult = (1, 1) if is_output and self.scale == 1 else (gw_out, gh_out)
         code = self.pass_header(desc, binds, save, compute, size_mult)
-        code += F16_PRELUDE
+        code += self.prelude
         if self.weights is not None:
             code += self.weights.index_macro()
         code += "\n"
@@ -1265,9 +1283,10 @@ class ComputeGraphConverter(GraphConverter):
 
     MAX_GROUPS = 16  # shared-memory budget at 8x8 threads (fp32 fallback)
 
-    def __init__(self, *args, inline_weights: bool = False, **kwargs):
+    def __init__(self, *args, inline_weights: bool = False, fp16_math: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
         self.inline_weights = inline_weights
+        self.fp16_math = fp16_math
 
     def convert(self) -> str:
         in_ch = self._input_channels()
@@ -1283,7 +1302,8 @@ class ComputeGraphConverter(GraphConverter):
 
         weights = None if self.inline_weights else WeightStore()
         builder = ComputePassBuilder(self.model_name, hook, scale, self.precision,
-                                     self.source, weights=weights)
+                                     self.source, weights=weights,
+                                     fp16_math=self.fp16_math)
 
         input_name = self.graph.input[0].name
         output_name = self.graph.output[0].name
@@ -1455,6 +1475,7 @@ def export_onnx_to_glsl(onnx_path: str,
                         expected_scale: Optional[int] = None,
                         legacy: bool = False,
                         inline_weights: bool = False,
+                        fp16_math: bool = False,
                         verbose: bool = True) -> str:
     if verbose:
         print(f"Loading ONNX model: {onnx_path}")
@@ -1465,7 +1486,8 @@ def export_onnx_to_glsl(onnx_path: str,
         try:
             converter = ComputeGraphConverter(onnx_path, model_name, precision,
                                               expected_scale, verbose,
-                                              inline_weights=inline_weights)
+                                              inline_weights=inline_weights,
+                                              fp16_math=fp16_math)
             shader = converter.convert()
         except ComputeUnsupported as e:
             if verbose:
@@ -1508,6 +1530,10 @@ models) are detected automatically from the ONNX graph.
                         help='Embed weights as inline fp32 constants (ArtCNN-style) '
                              'instead of the fp16 //!TEXTURE data block; larger file, '
                              'exact fp32 weights')
+    parser.add_argument('--fp16-math', action='store_true',
+                        help='Use fp16 arithmetic types in compute passes. Slightly '
+                             'faster on vo=gpu-next with Vulkan, but produces WRONG '
+                             'results on the d3d11 backend (mpv Windows default)')
     args = parser.parse_args()
 
     print("=" * 60)
@@ -1523,6 +1549,7 @@ models) are detected automatically from the ONNX graph.
             expected_scale=args.scale,
             legacy=args.legacy,
             inline_weights=args.inline_weights,
+            fp16_math=args.fp16_math,
         )
     except ConversionError as e:
         print(f"\nError: {e}")

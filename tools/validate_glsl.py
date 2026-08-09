@@ -32,9 +32,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
-from export_glsl import F16_PRELUDE  # noqa: E402
-
-FP32_PRELUDE = "#define V4 vec4\n#define M4 mat4\n#define F float\n"
+from export_glsl import F16_PRELUDE, FP32_PRELUDE  # noqa: E402
 
 VERTEX_SHADER = """#version 430
 const vec2 verts[3] = vec2[](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
@@ -145,7 +143,12 @@ class ShaderRunner:
 
     def _macros(self, names: List[str], out_size: Tuple[int, int]) -> str:
         lines = []
+        data_names = {dt.name for dt in self.data_textures}
         for i, name in enumerate(names):
+            if name in data_names:
+                # mpv exposes //!TEXTURE binds as the bare sampler only
+                lines.append(f"uniform sampler2D {name};")
+                continue
             lines.append(f"uniform sampler2D {name}_raw;")
             lines.append(f"uniform vec2 {name}_size;")
             lines.append(f"const float {name}_mul = 1.0;")
@@ -154,6 +157,19 @@ class ShaderRunner:
             lines.append(f"#define {name}_pos (gl_FragCoord.xy / vec2({out_size[0]}.0, {out_size[1]}.0))")
             lines.append(f"#define {name}_texOff(o) {name}_tex({name}_pos + {name}_pt * vec2(o))")
         return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _bind(prog, binds: List[str], textures: Dict[str, object]) -> None:
+        for i, b in enumerate(binds):
+            if f"{b}_raw" in prog:
+                prog[f"{b}_raw"].value = i
+                textures[b].use(i)
+            elif b in prog:  # //!TEXTURE data textures: bare sampler name
+                prog[b].value = i
+                textures[b].use(i)
+            if f"{b}_size" in prog:
+                tex = textures[b]
+                prog[f"{b}_size"].value = (float(tex.width), float(tex.height))
 
     def run(self, hooked: np.ndarray) -> np.ndarray:
         """hooked: float32 HxWx4 input; returns float32 HxWx4 output of the
@@ -203,13 +219,7 @@ class ShaderRunner:
                     + "\nvoid main() { hook(); }\n"
                 )
                 prog = ctx.compute_shader(src)
-                for i, b in enumerate(binds):
-                    if f"{b}_raw" in prog:
-                        prog[f"{b}_raw"].value = i
-                        textures[b].use(i)
-                    if f"{b}_size" in prog:
-                        tex = textures[b]
-                        prog[f"{b}_size"].value = (float(tex.width), float(tex.height))
+                self._bind(prog, binds, textures)
                 out_tex.bind_to_image(0, read=False, write=True)
                 prog.run(math.ceil(out_w / bw), math.ceil(out_h / bh), 1)
             else:
@@ -221,13 +231,7 @@ class ShaderRunner:
                     + "\nvoid main() { out_color = hook(); }\n"
                 )
                 prog = ctx.program(vertex_shader=VERTEX_SHADER, fragment_shader=src)
-                for i, b in enumerate(binds):
-                    if f"{b}_raw" in prog:
-                        prog[f"{b}_raw"].value = i
-                        textures[b].use(i)
-                    if f"{b}_size" in prog:
-                        tex = textures[b]
-                        prog[f"{b}_size"].value = (float(tex.width), float(tex.height))
+                self._bind(prog, binds, textures)
                 fbo = ctx.framebuffer(color_attachments=[out_tex])
                 fbo.use()
                 vao = ctx.vertex_array(prog, [])
