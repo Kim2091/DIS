@@ -1,11 +1,9 @@
 """
 ONNX to GLSL Shader Converter for DIS (Direct Image Supersampling)
 
-Converts trained ONNX models to mpv-compatible GLSL shaders.
-Inspired by ArtCNN's approach: https://github.com/Artoriuz/ArtCNN
-
-Unlike the previous converter, this one walks the actual ONNX graph instead
-of assuming a fixed layer layout, so it supports:
+Converts trained ONNX models to mpv-compatible GLSL shaders. The converter
+walks the actual ONNX graph instead of assuming a fixed layer layout, so it
+supports:
 - All DIS scales (1x, 2x, 3x, 4x) including PixelShuffle (DepthToSpace) upsampling
 - Regular and depthwise-separable (LightBlock) variants
 - PReLU / ReLU activations, including the PReLU that follows PixelShuffle
@@ -13,10 +11,29 @@ of assuming a fixed layer layout, so it supports:
 - FP16 and FP32 ONNX weights
 - LUMA (1-channel) and RGB/MAIN (3-channel) models, auto-detected
 
+Two emitters, chosen automatically:
+
+- Compute (default when applicable): one compute pass per conv layer, with
+  the feature map's ceil(C/4) vec4 groups packed spatially into a single
+  texture and the input tile staged through workgroup shared memory, using
+  fp16 arithmetic where available. This follows the approach of ArtCNN
+  (https://github.com/Artoriuz/ArtCNN, MIT) and needs vo=gpu-next or
+  vo=gpu with OpenGL 4.3+/Vulkan. Used for graphs whose convs all run at
+  input resolution with <= 64 channels (all DIS2 graphs, 1x DIS graphs).
+  Weights are stored as an fp16 //!TEXTURE data block (RAVU-style), ~4 hex
+  chars per weight; on gpu-next the arithmetic is fp16 anyway, so nothing
+  is lost. --inline-weights embeds them as fp32 GLSL constants instead
+  (ArtCNN-style, ~3.5x larger file, bit-exact fp32 weights).
+
+- Fragment (fallback, or --legacy): one pass per 4 output channels. Works
+  everywhere mpv user shaders work; needed for graphs with high-resolution
+  feature maps (2x/3x/4x DIS models).
+
 Supported ONNX ops: Conv (groups=1 or depthwise), PRelu, Relu, Add,
 DepthToSpace (CRD/DCR), Resize (bilinear global residual), Constant, Identity.
-Export models with tools/export_onnx.py (opset 17); older opsets that emit
-Reshape/Transpose chains for PixelShuffle are not supported.
+Export models with tools/fuse_dis2.py or tools/export_onnx.py (opset 17);
+older opsets that emit Reshape/Transpose chains for PixelShuffle are not
+supported.
 
 NOTE: intermediate feature maps contain negative values, so the shader needs
 float FBOs. Use vo=gpu-next (default float16 FBOs), or vo=gpu with
@@ -28,6 +45,7 @@ Usage:
 """
 
 import argparse
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -47,31 +65,41 @@ except ImportError:
 # Formatting helpers
 # =============================================================================
 
-def format_float(value: float, precision: int = 8) -> str:
-    """Format a float value for GLSL with appropriate precision."""
-    if abs(value) < 1e-10:
+def format_float(value: float, precision: Optional[int] = None) -> str:
+    """Format a float for GLSL.
+
+    precision=None emits the shortest string that round-trips in float32
+    (what ArtCNN's shaders use); an integer emits that many significant
+    digits instead, for smaller files at slightly reduced accuracy.
+    """
+    if precision is None:
+        s = str(np.float32(value))
+    else:
+        s = f"{float(np.float32(value)):.{precision}g}"
+    if s in ("0", "-0", "0e+00", "-0e+00"):
         return "0.0"
-    formatted = f"{value:.{precision}f}".rstrip('0').rstrip('.')
-    if '.' not in formatted:
-        formatted += ".0"
-    return formatted
+    if '.' not in s and 'e' not in s and 'E' not in s:
+        s += ".0"
+    return s
 
 
-def format_vec4(values: np.ndarray, precision: int = 8) -> str:
+def format_vec4(values: np.ndarray, precision: Optional[int] = None,
+                ctor: str = "vec4") -> str:
     """Format up to 4 values as a GLSL vec4, zero-padded."""
     vals = [format_float(float(v), precision) for v in np.asarray(values, dtype=np.float64).flatten()[:4]]
     while len(vals) < 4:
         vals.append("0.0")
-    return f"vec4({', '.join(vals)})"
+    return f"{ctor}({', '.join(vals)})"
 
 
-def format_mat4(values: np.ndarray, precision: int = 8) -> str:
+def format_mat4(values: np.ndarray, precision: Optional[int] = None,
+                ctor: str = "mat4") -> str:
     """Format 16 values as a GLSL mat4 (column-major order expected)."""
     flat = np.asarray(values, dtype=np.float64).flatten()
     vals = [format_float(float(v), precision) for v in flat[:16]]
     while len(vals) < 16:
         vals.append("0.0")
-    return f"mat4({', '.join(vals)})"
+    return f"{ctor}({', '.join(vals)})"
 
 
 def sanitize(name: str) -> str:
@@ -116,6 +144,39 @@ class ConvInfo:
 
 class ConversionError(Exception):
     pass
+
+
+class ComputeUnsupported(Exception):
+    """The graph cannot use the packed compute-shader emitter; the caller
+    falls back to the per-4-channel fragment emitter."""
+    pass
+
+
+def pack_grid(groups: int) -> Tuple[int, int]:
+    """Arrange `groups` vec4 slots into a (gw, gh) grid, gw >= gh, gw*gh ==
+    groups exactly (8 -> 4x2, 4 -> 2x2, 3 -> 3x1), following ArtCNN's
+    spatial packing of feature maps into a single texture."""
+    gh = int(math.isqrt(groups))
+    while groups % gh:
+        gh -= 1
+    return groups // gh, gh
+
+
+@dataclass
+class PackedTensor:
+    """A value in the compute-emitter graph.
+
+    kind:
+      'hooked' - the graph input (HOOKED texture, 1x scale)
+      'base'   - bilinear-upscaled graph input (virtual; sampled from HOOKED)
+      'packed' - feature maps at 1x, ceil(channels/4) vec4 groups packed
+                 spatially into one texture of size (W*gw, H*gh)
+    """
+    kind: str
+    channels: int
+    scale: int = 1
+    name: str = ""
+    grid: Tuple[int, int] = (1, 1)
 
 
 # =============================================================================
@@ -419,11 +480,493 @@ class ShaderBuilder:
 
 
 # =============================================================================
+# Compute-shader emission (ArtCNN-style)
+#
+# One pass per conv layer. A C-channel feature map is stored as a single
+# texture of size (W*gw, H*gh): ceil(C/4) vec4 groups arranged in a gw x gh
+# grid per logical pixel. Each workgroup cooperatively loads its input tile
+# (all groups, plus the conv apron) into shared memory, then every thread
+# computes all output channels of one logical pixel with mat4 madds and
+# writes them with imageStore. Arithmetic runs in fp16 where
+# GL_EXT_shader_explicit_arithmetic_types_float16 is available.
+#
+# This layout follows ArtCNN (MIT, (c) Joao Chrisostomo, Kacper Michajlow):
+# https://github.com/Artoriuz/ArtCNN
+# =============================================================================
+
+F16_PRELUDE = """#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#ifdef GL_EXT_shader_explicit_arithmetic_types_float16
+#\tdefine V4 f16vec4
+#\tdefine M4 f16mat4
+#\tdefine F float16_t
+#else
+#\tdefine V4 vec4
+#\tdefine M4 mat4
+#\tdefine F float
+#endif
+"""
+
+
+class WeightStore:
+    """fp16 weights packed into an mpv //!TEXTURE data block (RAVU-style).
+
+    Texels are rgba16hf (4 fp16 values each); shaders fetch them with
+    texelFetch through the wat() index macro. Cuts the file to ~4 hex chars
+    per weight, and on gpu-next arithmetic runs at fp16 anyway, so storing
+    fp16 weights loses nothing.
+    """
+
+    NAME = "WEIGHTS"
+    WIDTH = 256  # texels per row; any value well under GPU texture limits
+
+    def __init__(self):
+        self.texels: List[np.ndarray] = []
+
+    def add_vec4(self, values: np.ndarray) -> int:
+        """Store up to 4 values as one texel, zero-padded; returns its index."""
+        v = np.zeros(4, dtype=np.float32)
+        flat = np.asarray(values, dtype=np.float32).flatten()
+        v[:flat.size] = flat
+        f16 = v.astype(np.float16)
+        if not np.all(np.isfinite(f16)):
+            f16 = np.clip(v, -65504, 65504).astype(np.float16)
+        self.texels.append(f16)
+        return len(self.texels) - 1
+
+    def add_mat4(self, mat: np.ndarray) -> int:
+        """Store a 4x4 matrix as 4 column texels; returns the first index."""
+        base = len(self.texels)
+        for col in np.asarray(mat, dtype=np.float32).T:
+            self.add_vec4(col)
+        return base
+
+    def index_macro(self) -> str:
+        return (f"#define wat(i) ivec2((i) % {self.WIDTH}, (i) / {self.WIDTH})\n"
+                f"#define wtex(i) V4(texelFetch({self.NAME}_raw, wat(i), 0))\n")
+
+    def texture_block(self) -> str:
+        n = len(self.texels)
+        height = (n + self.WIDTH - 1) // self.WIDTH
+        data = np.zeros((height * self.WIDTH, 4), dtype=np.float16)
+        data[:n] = np.stack(self.texels)
+        return (f"//!TEXTURE {self.NAME}\n"
+                f"//!SIZE {self.WIDTH} {height}\n"
+                f"//!FORMAT rgba16hf\n"
+                f"//!FILTER NEAREST\n"
+                f"{data.tobytes().hex()}\n\n")
+
+
+class ComputePassBuilder:
+    def __init__(self, model_name: str, hook: str, scale: int, precision: Optional[int],
+                 source: str, weights: Optional[WeightStore] = None):
+        self.model_name = model_name
+        self.hook = hook            # 'LUMA' or 'MAIN'
+        self.scale = scale          # network scale (for WHEN / final pass size)
+        self.precision = precision
+        self.source = source
+        self.weights = weights      # None -> ArtCNN-style inline constants
+        self.passes: List[str] = []
+
+        if scale > 1:
+            self.when = f"OUTPUT.w {hook}.w / 1.2 > OUTPUT.h {hook}.h / 1.2 > *"
+        else:
+            self.when = ""
+
+    def file_header(self) -> str:
+        return (
+            f"// {self.model_name} - DIS (Direct Image Supersampling)\n"
+            f"// Auto-generated mpv GLSL shader ({self.scale}x, {self.hook} hook, compute)\n"
+            f"// Source model: {self.source}\n"
+            f"// Generated by tools/export_glsl.py\n"
+            f"//\n"
+            f"// Requires compute shader support: vo=gpu-next (recommended),\n"
+            f"// or vo=gpu with OpenGL 4.3+ / Vulkan. Intermediate feature maps\n"
+            f"// need float FBOs (default on gpu-next; fbo-format=rgba16f on gpu).\n"
+            f"\n"
+        )
+
+    def pass_header(self, desc: str, binds: List[str], save: Optional[str],
+                    compute: Tuple[int, int, int, int],
+                    size_mult: Tuple[int, int]) -> str:
+        bw, bh, tw, th = compute
+        lines = [f"//!DESC {self.model_name} {desc}",
+                 f"//!COMPUTE {bw} {bh} {tw} {th}",
+                 f"//!HOOK {self.hook}"]
+        seen = set()
+        for tex in binds:
+            if tex not in seen:
+                seen.add(tex)
+                lines.append(f"//!BIND {tex}")
+        if save:
+            lines.append(f"//!SAVE {save}")
+        sw, sh = size_mult
+        if sw != 1:
+            lines.append(f"//!WIDTH {self.hook}.w {sw}.0 *")
+        if sh != 1:
+            lines.append(f"//!HEIGHT {self.hook}.h {sh}.0 *")
+        if save:
+            lines.append("//!COMPONENTS 4")
+        if self.when:
+            lines.append(f"//!WHEN {self.when}")
+        lines.append("")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _threads(num_in_groups: int) -> Tuple[int, int]:
+        # 12x16 matches ArtCNN and fits 8 input groups in the 32 KB minimum
+        # shared memory at the fp32 fallback; wider nets drop to 8x8.
+        return (12, 16) if num_in_groups <= 8 else (8, 8)
+
+    def _vec4(self, values: np.ndarray) -> str:
+        return format_vec4(values, self.precision, ctor="V4")
+
+    def _mat4(self, values: np.ndarray) -> str:
+        return format_mat4(values, self.precision, ctor="M4")
+
+    def _act(self, act: Optional[Tuple[str, Optional[np.ndarray]]],
+             var: str, ch_start: int, ch_count: int) -> str:
+        """PReLU as max(x,0) + a*min(x,0): exact, and avoids relying on
+        mix/step overloads for f16 types."""
+        if act is None:
+            return ""
+        kind, slopes = act
+        if kind == "relu":
+            return f"    {var} = max({var}, V4(0.0));\n"
+        if kind == "prelu":
+            s = np.asarray(slopes, dtype=np.float64).flatten()
+            if s.size == 1:
+                s = np.repeat(s, ch_start + ch_count)
+            vals = s[ch_start:ch_start + ch_count]
+            return (f"    {var} = max({var}, V4(0.0))"
+                    f" + {self._vec4(vals)} * min({var}, V4(0.0));\n")
+        raise ConversionError(f"Unknown activation: {kind}")
+
+    def _final_store(self, expr: str, coord: str) -> str:
+        code = f"    vec4 res = clamp(vec4({expr}), 0.0, 1.0);\n"
+        if self.hook == "LUMA":
+            code += f"    imageStore(out_image, {coord}, vec4(res.x, 0.0, 0.0, 1.0));\n"
+        else:
+            code += f"    imageStore(out_image, {coord}, vec4(res.rgb, 1.0));\n"
+        return code
+
+    # -- conv pass (one per layer) --------------------------------------------
+
+    def emit_conv(self,
+                  conv: ConvInfo,
+                  inp: PackedTensor,
+                  out_name: str,
+                  out_grid: Tuple[int, int],
+                  act: Optional[Tuple[str, Optional[np.ndarray]]],
+                  residual: Optional[PackedTensor],
+                  is_output: bool) -> None:
+        out_ch, w_in_ch, kh, kw = conv.weight.shape
+        depthwise = conv.groups > 1
+        if depthwise and (conv.groups != out_ch or w_in_ch != 1 or inp.channels != out_ch):
+            raise ConversionError(
+                f"Conv '{conv.name}': only groups=1 or full depthwise convs are supported "
+                f"(groups={conv.groups}, weight shape {conv.weight.shape})")
+
+        hooked_in = inp.kind == "hooked"
+        luma_in = hooked_in and inp.channels == 1
+        num_in_groups = 1 if hooked_in else (inp.channels + 3) // 4
+        num_out_groups = (out_ch + 3) // 4
+        gw_in, gh_in = (1, 1) if hooked_in else inp.grid
+        gw_out, gh_out = (1, 1) if is_output else out_grid
+        in_tex = "HOOKED" if hooked_in else inp.name
+
+        tw, th = self._threads(num_in_groups)
+        compute = (tw * gw_out, th * gh_out, tw, th)
+
+        binds = [in_tex]
+        if self.weights is not None:
+            binds.append(WeightStore.NAME)
+        if residual is not None:
+            binds.append("HOOKED" if residual.kind == "hooked" else residual.name)
+
+        desc = f"{conv.name} ({out_ch}ch)"
+        save = None if is_output else out_name
+        size_mult = (1, 1) if is_output and self.scale == 1 else (gw_out, gh_out)
+        code = self.pass_header(desc, binds, save, compute, size_mult)
+        code += F16_PRELUDE
+        if self.weights is not None:
+            code += self.weights.index_macro()
+        code += "\n"
+
+        elem = "F" if luma_in else "V4"
+        code += (f"const ivec2 ksize = ivec2({kw}, {kh});\n"
+                 "const ivec2 offset = ksize / 2;\n"
+                 "const ivec2 wg_size = ivec2(gl_WorkGroupSize);\n"
+                 "const ivec2 isize = wg_size + ksize - 1;\n"
+                 f"shared {elem} inp[{num_in_groups}][isize.y][isize.x];\n"
+                 "void hook() {\n"
+                 "    const uvec2 local_xy = gl_LocalInvocationID.xy;\n"
+                 "    ivec2 base = ivec2(gl_WorkGroupID) * wg_size;\n"
+                 "    for (uint y = local_xy.y; y < isize.y; y += wg_size.y) {\n"
+                 "        for (uint x = local_xy.x; x < isize.x; x += wg_size.x) {\n"
+                 f"            const ivec2 input_base = (base + ivec2(x,y) - offset) * ivec2({gw_in}, {gh_in});\n")
+        for g in range(num_in_groups):
+            dx, dy = g % gw_in, g // gw_in
+            fetch = f"{in_tex}_mul * texelFetch({in_tex}_raw, input_base + ivec2({dx}, {dy}), 0)"
+            if luma_in:
+                code += f"            inp[{g}][y][x] = F(({fetch}).x);\n"
+            else:
+                code += f"            inp[{g}][y][x] = V4({fetch});\n"
+        code += ("        }\n"
+                 "    }\n"
+                 "\n"
+                 "    barrier();\n")
+
+        if self.weights is None:
+            rv = [f"result{g}" for g in range(num_out_groups)]
+            code += self._inline_body(conv, inp, elem, depthwise, luma_in,
+                                      num_in_groups, num_out_groups)
+        else:
+            rv = [f"acc[{g}]" for g in range(num_out_groups)]
+            code += self._packed_body(conv, inp, elem, depthwise, luma_in,
+                                      num_in_groups, num_out_groups)
+
+        for g in range(num_out_groups):
+            oc0 = g * 4
+            code += self._act(act, rv[g], oc0, min(4, out_ch - oc0))
+
+        if residual is not None:
+            code += "    const ivec2 opix = ivec2(gl_GlobalInvocationID);\n"
+            if residual.kind == "hooked":
+                code += (f"    {rv[0]} += V4(HOOKED_mul * "
+                         f"texelFetch(HOOKED_raw, opix, 0));\n")
+            else:
+                rw, rh = residual.grid
+                rt = residual.name
+                for g in range(num_out_groups):
+                    dx, dy = g % rw, g // rw
+                    code += (f"    {rv[g]} += V4({rt}_mul * texelFetch({rt}_raw, "
+                             f"opix * ivec2({rw}, {rh}) + ivec2({dx}, {dy}), 0));\n")
+
+        if is_output:
+            code += self._final_store(rv[0], "ivec2(gl_GlobalInvocationID)")
+            code += "}\n\n"
+        else:
+            code += (f"    const ivec2 output_base = ivec2(gl_GlobalInvocationID)"
+                     f" * ivec2({gw_out}, {gh_out});\n")
+            for g in range(num_out_groups):
+                dx, dy = g % gw_out, g // gw_out
+                code += (f"    imageStore(out_image, output_base + ivec2({dx}, {dy}), "
+                         f"vec4({rv[g]}));\n")
+            code += "}\n\n"
+
+        self.passes.append(code)
+
+    def _inline_body(self, conv: ConvInfo, inp: PackedTensor, elem: str,
+                     depthwise: bool, luma_in: bool,
+                     num_in_groups: int, num_out_groups: int) -> str:
+        """Weights as inline constants (ArtCNN-style)."""
+        out_ch, _, kh, kw = conv.weight.shape
+        code = ""
+        for g in range(num_out_groups):
+            oc0, oc1 = g * 4, min(g * 4 + 4, out_ch)
+            bias = conv.bias[oc0:oc1] if conv.bias is not None else np.zeros(oc1 - oc0)
+            code += f"    V4 result{g} = {self._vec4(bias)};\n"
+
+        for ig in range(num_in_groups):
+            taps = []
+            for ky in range(kh):
+                for kx in range(kw):
+                    name = f"inp_{ig}_{kx}_{ky}"
+                    taps.append((kx, ky, name))
+                    code += (f"    const {elem} {name} = "
+                             f"inp[{ig}][local_xy.y + {ky}][local_xy.x + {kx}];\n")
+            for og in range(num_out_groups):
+                if depthwise and og != ig:
+                    continue
+                oc0, oc1 = og * 4, min(og * 4 + 4, out_ch)
+                oc_count = oc1 - oc0
+                for kx, ky, name in taps:
+                    if depthwise or luma_in:
+                        w = conv.weight[oc0:oc1, 0, ky, kx]
+                        if np.allclose(w, 0, atol=1e-8):
+                            continue
+                        code += f"    result{og} += {self._vec4(w)} * {name};\n"
+                    else:
+                        ic0 = ig * 4
+                        ic1 = min(ic0 + 4, inp.channels)
+                        w = conv.weight[oc0:oc1, ic0:ic1, ky, kx]
+                        if np.allclose(w, 0, atol=1e-8):
+                            continue
+                        w_pad = np.zeros((4, 4), dtype=np.float64)
+                        w_pad[:oc_count, :ic1 - ic0] = w
+                        code += f"    result{og} += {self._mat4(w_pad.T)} * {name};\n"
+        return code
+
+    def _packed_body(self, conv: ConvInfo, inp: PackedTensor, elem: str,
+                     depthwise: bool, luma_in: bool,
+                     num_in_groups: int, num_out_groups: int) -> str:
+        """Weights fetched from the fp16 //!TEXTURE data block."""
+        out_ch, _, kh, kw = conv.weight.shape
+        store = self.weights
+        taps = kh * kw
+
+        bias_base = None
+        for g in range(num_out_groups):
+            oc0, oc1 = g * 4, min(g * 4 + 4, out_ch)
+            bias = conv.bias[oc0:oc1] if conv.bias is not None else np.zeros(oc1 - oc0)
+            idx = store.add_vec4(bias)
+            if bias_base is None:
+                bias_base = idx
+
+        w_base = None
+        if depthwise or luma_in:
+            # one V4 texel per (out group, tap): depthwise diagonal / luma row.
+            # depthwise layout is og-major, luma is tap-major (matches the
+            # loop nests below).
+            if depthwise:
+                order = [(og, ky, kx) for og in range(num_out_groups)
+                         for ky in range(kh) for kx in range(kw)]
+            else:
+                order = [(og, ky, kx) for ky in range(kh) for kx in range(kw)
+                         for og in range(num_out_groups)]
+            for og, ky, kx in order:
+                oc0, oc1 = og * 4, min(og * 4 + 4, out_ch)
+                idx = store.add_vec4(conv.weight[oc0:oc1, 0, ky, kx])
+                if w_base is None:
+                    w_base = idx
+        else:
+            # 4 column texels per (in group, tap, out group) mat4
+            for ig in range(num_in_groups):
+                ic0 = ig * 4
+                ic1 = min(ic0 + 4, inp.channels)
+                for ky in range(kh):
+                    for kx in range(kw):
+                        for og in range(num_out_groups):
+                            oc0, oc1 = og * 4, min(og * 4 + 4, out_ch)
+                            w_pad = np.zeros((4, 4), dtype=np.float64)
+                            w_pad[:oc1 - oc0, :ic1 - ic0] = conv.weight[oc0:oc1, ic0:ic1, ky, kx]
+                            idx = store.add_mat4(w_pad)
+                            if w_base is None:
+                                w_base = idx
+
+        og_n = num_out_groups
+        code = (f"    V4 acc[{og_n}];\n"
+                f"    for (int og = 0; og < {og_n}; og++)\n"
+                f"        acc[og] = wtex({bias_base} + og);\n")
+        if depthwise:
+            code += (f"    for (int og = 0; og < {og_n}; og++)\n"
+                     f"        for (int t = 0; t < {taps}; t++)\n"
+                     f"            acc[og] += wtex({w_base} + og * {taps} + t)"
+                     f" * inp[og][local_xy.y + t / {kw}][local_xy.x + t % {kw}];\n")
+        elif luma_in:
+            code += (f"    for (int t = 0; t < {taps}; t++) {{\n"
+                     f"        const F v = inp[0][local_xy.y + t / {kw}][local_xy.x + t % {kw}];\n"
+                     f"        for (int og = 0; og < {og_n}; og++)\n"
+                     f"            acc[og] += wtex({w_base} + t * {og_n} + og) * v;\n"
+                     f"    }}\n")
+        else:
+            code += (f"    for (int ig = 0; ig < {num_in_groups}; ig++)\n"
+                     f"        for (int t = 0; t < {taps}; t++) {{\n"
+                     f"            const V4 v = inp[ig][local_xy.y + t / {kw}][local_xy.x + t % {kw}];\n"
+                     f"            const int wb = {w_base} + ((ig * {taps} + t) * {og_n}) * 4;\n"
+                     f"            for (int og = 0; og < {og_n}; og++)\n"
+                     f"                acc[og] += M4(wtex(wb + og * 4), wtex(wb + og * 4 + 1),\n"
+                     f"                              wtex(wb + og * 4 + 2), wtex(wb + og * 4 + 3)) * v;\n"
+                     f"        }}\n")
+        return code
+
+    # -- final DepthToSpace pass ----------------------------------------------
+
+    def emit_dts_output(self,
+                        inp: PackedTensor,
+                        r: int,
+                        mode: str,
+                        act: Optional[Tuple[str, Optional[np.ndarray]]],
+                        residual_base: bool) -> None:
+        """Final pass: unpack [C*r^2, H, W] -> [C, H*r, W*r], optionally add
+        the bilinear global residual, clamp, and write the output."""
+        c_out = inp.channels // (r * r)
+        gw, gh = inp.grid
+        tw, th = 12, 16
+        binds = [inp.name] + (["HOOKED"] if residual_base else [])
+        code = self.pass_header(f"DepthToSpace {r}x", binds, None,
+                                (tw, th, tw, th), (r, r))
+        code += ("void hook() {\n"
+                 "    ivec2 o = ivec2(gl_GlobalInvocationID);\n"
+                 f"    ivec2 lr = o / {r};\n"
+                 f"    ivec2 sp = o - lr * {r};\n"
+                 f"    int idx = sp.y * {r} + sp.x;\n"
+                 "    vec4 result = vec4(0.0);\n"
+                 "    int ch;\n"
+                 "    ivec2 tc;\n")
+        for c in range(c_out):
+            if mode == "CRD":
+                code += f"    ch = {c * r * r} + idx;\n"
+            else:
+                code += f"    ch = idx * {c_out} + {c};\n"
+            code += (f"    tc = lr * ivec2({gw}, {gh})"
+                     f" + ivec2((ch >> 2) % {gw}, (ch >> 2) / {gw});\n")
+            code += (f"    result[{c}] = {inp.name}_mul * "
+                     f"texelFetch({inp.name}_raw, tc, 0)[ch & 3];\n")
+        if act is not None:
+            kind, slopes = act
+            if kind == "relu":
+                code += "    result = max(result, vec4(0.0));\n"
+            else:
+                s = np.asarray(slopes, dtype=np.float64).flatten()
+                if s.size == 1:
+                    s = np.repeat(s, c_out)
+                code += (f"    result = max(result, vec4(0.0)) + "
+                         f"{format_vec4(s[:c_out], self.precision)} * min(result, vec4(0.0));\n")
+        if residual_base:
+            code += f"    result += HOOKED_tex((vec2(o) + 0.5) * HOOKED_pt / {r}.0);\n"
+        code += self._final_store("result", "o")
+        code += "}\n\n"
+        self.passes.append(code)
+
+    # -- generic add pass (fallback) ------------------------------------------
+
+    def emit_add(self, a: PackedTensor, b: PackedTensor, out_name: str) -> None:
+        gw, gh = a.grid
+        tw, th = 12, 16
+        code = self.pass_header("Add", [a.name, b.name], out_name,
+                                (tw * gw, th * gh, tw, th), (gw, gh))
+        code += ("void hook() {\n"
+                 "    const ivec2 opix = ivec2(gl_GlobalInvocationID);\n")
+        num_groups = (a.channels + 3) // 4
+        for g in range(num_groups):
+            dx, dy = g % gw, g // gw
+            coord = f"opix * ivec2({gw}, {gh}) + ivec2({dx}, {dy})"
+            code += (f"    imageStore(out_image, {coord}, "
+                     f"vec4({a.name}_mul * texelFetch({a.name}_raw, {coord}, 0)"
+                     f" + {b.name}_mul * texelFetch({b.name}_raw, {coord}, 0)));\n")
+        code += "}\n\n"
+        self.passes.append(code)
+
+    # -- final copy pass (graph ends in a saved texture) ----------------------
+
+    def emit_output_copy(self, inp: PackedTensor) -> None:
+        tw, th = 12, 16
+        s = inp.scale
+        code = self.pass_header("Output", [inp.name], None,
+                                (tw, th, tw, th), (s, s))
+        code += ("void hook() {\n"
+                 "    ivec2 o = ivec2(gl_GlobalInvocationID);\n")
+        gw, gh = inp.grid
+        code += (f"    vec4 v = {inp.name}_mul * "
+                 f"texelFetch({inp.name}_raw, o * ivec2({gw}, {gh}), 0);\n")
+        code += self._final_store("v", "o")
+        code += "}\n\n"
+        self.passes.append(code)
+
+    def build(self) -> str:
+        texture = ""
+        if self.weights is not None and self.weights.texels:
+            texture = self.weights.texture_block()
+        return self.file_header() + texture + "".join(self.passes)
+
+
+# =============================================================================
 # ONNX graph walking
 # =============================================================================
 
 class GraphConverter:
-    def __init__(self, onnx_path: str, model_name: str, precision: int = 8,
+    def __init__(self, onnx_path: str, model_name: str, precision: Optional[int] = None,
                  expected_scale: Optional[int] = None, verbose: bool = True):
         if not ONNX_AVAILABLE:
             raise ImportError("onnx package required. Install with: pip install onnx")
@@ -710,6 +1253,197 @@ class GraphConverter:
         return builder.build()
 
 
+class ComputeGraphConverter(GraphConverter):
+    """Emit one compute pass per layer with spatially packed feature maps.
+
+    Applicable when every conv runs at the input resolution with at most 16
+    vec4 groups (<= 64 channels) and DepthToSpace, if present, produces the
+    final output -- true for all DIS2 graphs and 1x DIS graphs. Anything
+    else raises ComputeUnsupported and the caller falls back to the
+    per-4-channel fragment emitter.
+    """
+
+    MAX_GROUPS = 16  # shared-memory budget at 8x8 threads (fp32 fallback)
+
+    def __init__(self, *args, inline_weights: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.inline_weights = inline_weights
+
+    def convert(self) -> str:
+        in_ch = self._input_channels()
+        hook = "LUMA" if in_ch == 1 else "MAIN"
+        scale = self._detect_scale()
+        if self.expected_scale is not None and self.expected_scale != scale:
+            raise ConversionError(
+                f"--scale {self.expected_scale} does not match the model "
+                f"(detected {scale}x from the ONNX graph)")
+
+        self._log(f"  Input: {in_ch} channel(s) -> hooking {hook}")
+        self._log(f"  Detected scale: {scale}x")
+
+        weights = None if self.inline_weights else WeightStore()
+        builder = ComputePassBuilder(self.model_name, hook, scale, self.precision,
+                                     self.source, weights=weights)
+
+        input_name = self.graph.input[0].name
+        output_name = self.graph.output[0].name
+        tensors: Dict[str, PackedTensor] = {
+            input_name: PackedTensor(kind="hooked", channels=in_ch)
+        }
+        consumed = set()
+        tex_counter = [0]
+
+        def new_texture() -> str:
+            tex_counter[0] += 1
+            return f"t{tex_counter[0] - 1}"
+
+        def fuse_activation(cur_out: str):
+            act = None
+            nxt = self._single_consumer(cur_out)
+            if nxt is not None and nxt.op_type == "Relu":
+                act = ("relu", None)
+                consumed.add(id(nxt))
+                cur_out = nxt.output[0]
+            elif nxt is not None and nxt.op_type == "PRelu":
+                act = ("prelu", self._slopes(nxt))
+                consumed.add(id(nxt))
+                cur_out = nxt.output[0]
+            return act, cur_out
+
+        for node in self.graph.node:
+            if id(node) in consumed or node.op_type == "Constant":
+                continue
+
+            if node.op_type in ("Identity", "Cast"):
+                src = node.input[0]
+                if src in self.weights:
+                    self.weights[node.output[0]] = self.weights[src]
+                elif src in tensors:
+                    tensors[node.output[0]] = tensors[src]
+                continue
+
+            if node.op_type == "Resize":
+                src = node.input[0]
+                if src not in tensors or tensors[src].kind != "hooked":
+                    raise ConversionError(
+                        "Resize is only supported as the bilinear global residual on the input")
+                mode = self._attr(node, "mode", b"nearest")
+                mode = mode.decode() if isinstance(mode, bytes) else mode
+                if mode not in ("linear", "cubic"):
+                    raise ConversionError(f"Resize mode '{mode}' not supported (expected linear)")
+                if mode == "cubic":
+                    self._log("  Warning: cubic Resize approximated with GPU bilinear sampling")
+                tensors[node.output[0]] = PackedTensor(kind="base", channels=in_ch, scale=scale)
+                continue
+
+            if node.op_type == "Conv":
+                conv = self._conv_info(node)
+                inp = tensors.get(node.input[0])
+                if inp is None:
+                    raise ConversionError(f"Conv '{conv.name}': input tensor not available")
+                if inp.kind == "base" or inp.scale != 1:
+                    raise ComputeUnsupported(
+                        f"conv '{conv.name}' does not run at input resolution")
+
+                out_ch = conv.weight.shape[0]
+                num_in_groups = 1 if inp.kind == "hooked" else (inp.channels + 3) // 4
+                num_out_groups = (out_ch + 3) // 4
+                if max(num_in_groups, num_out_groups) > self.MAX_GROUPS:
+                    raise ComputeUnsupported(
+                        f"conv '{conv.name}' needs {max(num_in_groups, num_out_groups)} "
+                        f"vec4 groups (> {self.MAX_GROUPS})")
+
+                act, cur_out = fuse_activation(node.output[0])
+
+                residual = None
+                nxt = self._single_consumer(cur_out)
+                if nxt is not None and nxt.op_type == "Add":
+                    other = nxt.input[1] if nxt.input[0] == cur_out else nxt.input[0]
+                    other_t = tensors.get(other)
+                    if other_t is not None and other_t.channels == out_ch:
+                        if other_t.kind == "packed":
+                            residual = other_t
+                            consumed.add(id(nxt))
+                            cur_out = nxt.output[0]
+                        elif other_t.kind == "hooked":
+                            residual = other_t
+                            consumed.add(id(nxt))
+                            cur_out = nxt.output[0]
+                        elif other_t.kind == "base":
+                            raise ComputeUnsupported(
+                                f"conv '{conv.name}' adds the bilinear base at high resolution")
+
+                is_output = (cur_out == output_name)
+                if is_output and out_ch > 4:
+                    raise ComputeUnsupported(f"output conv '{conv.name}' has {out_ch} channels")
+
+                out_grid = pack_grid(num_out_groups)
+                out_name = new_texture()
+                builder.emit_conv(conv, inp, out_name, out_grid, act, residual, is_output)
+                tensors[cur_out] = PackedTensor(kind="packed", channels=out_ch,
+                                                name=out_name, grid=out_grid)
+                continue
+
+            if node.op_type == "DepthToSpace":
+                inp = tensors.get(node.input[0])
+                if inp is None or inp.kind != "packed":
+                    raise ConversionError(f"DepthToSpace '{node.name}': input tensor not available")
+                r = self._attr(node, "blocksize")
+                mode = self._attr(node, "mode", b"DCR")
+                mode = mode.decode() if isinstance(mode, bytes) else mode
+                if inp.channels % (r * r) != 0:
+                    raise ConversionError(f"DepthToSpace '{node.name}': channels not divisible by r^2")
+                c_out = inp.channels // (r * r)
+
+                act, cur_out = fuse_activation(node.output[0])
+
+                residual_base = False
+                nxt = self._single_consumer(cur_out)
+                if nxt is not None and nxt.op_type == "Add":
+                    other = nxt.input[1] if nxt.input[0] == cur_out else nxt.input[0]
+                    other_t = tensors.get(other)
+                    if (other_t is not None and other_t.kind in ("hooked", "base")
+                            and other_t.channels == c_out):
+                        residual_base = True
+                        consumed.add(id(nxt))
+                        cur_out = nxt.output[0]
+
+                if cur_out != output_name or c_out > 4:
+                    raise ComputeUnsupported(
+                        f"DepthToSpace '{node.name}' is not the final output stage")
+
+                builder.emit_dts_output(inp, r, mode, act, residual_base)
+                tensors[cur_out] = PackedTensor(kind="packed", channels=c_out, scale=r)
+                continue
+
+            if node.op_type == "Add":
+                a = tensors.get(node.input[0])
+                b = tensors.get(node.input[1])
+                if a is None or b is None:
+                    raise ConversionError(f"Add '{node.name}': inputs not available")
+                if (a.kind != "packed" or b.kind != "packed"
+                        or a.channels != b.channels or a.scale != b.scale):
+                    raise ComputeUnsupported(f"Add '{node.name}': unsupported operand combination")
+                out_name = new_texture()
+                builder.emit_add(a, b, out_name)
+                tensors[node.output[0]] = PackedTensor(kind="packed", channels=a.channels,
+                                                       scale=a.scale, name=out_name, grid=a.grid)
+                continue
+
+            raise ConversionError(
+                f"Unsupported op '{node.op_type}' ({node.name}). "
+                f"Re-export the model with tools/export_onnx.py (opset 17).")
+
+        out_t = tensors.get(output_name)
+        if out_t is None:
+            raise ConversionError("Graph output was never produced")
+        if out_t.name and builder.passes and f"//!SAVE {out_t.name}" in builder.passes[-1]:
+            builder.emit_output_copy(out_t)
+
+        self._log(f"  Generated {len(builder.passes)} compute passes")
+        return builder.build()
+
+
 # =============================================================================
 # Entry points
 # =============================================================================
@@ -717,13 +1451,28 @@ class GraphConverter:
 def export_onnx_to_glsl(onnx_path: str,
                         output_path: str,
                         model_name: str = "DIS",
-                        precision: int = 8,
+                        precision: Optional[int] = None,
                         expected_scale: Optional[int] = None,
+                        legacy: bool = False,
+                        inline_weights: bool = False,
                         verbose: bool = True) -> str:
     if verbose:
         print(f"Loading ONNX model: {onnx_path}")
-    converter = GraphConverter(onnx_path, model_name, precision, expected_scale, verbose)
-    shader = converter.convert()
+    if legacy:
+        converter = GraphConverter(onnx_path, model_name, precision, expected_scale, verbose)
+        shader = converter.convert()
+    else:
+        try:
+            converter = ComputeGraphConverter(onnx_path, model_name, precision,
+                                              expected_scale, verbose,
+                                              inline_weights=inline_weights)
+            shader = converter.convert()
+        except ComputeUnsupported as e:
+            if verbose:
+                print(f"  Compute emitter not applicable ({e});")
+                print("  falling back to per-4-channel fragment passes")
+            converter = GraphConverter(onnx_path, model_name, precision, expected_scale, verbose)
+            shader = converter.convert()
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -749,8 +1498,16 @@ models) are detected automatically from the ONNX graph.
     parser.add_argument('--name', type=str, default='DIS', help='Model name for shader comments')
     parser.add_argument('--scale', type=int, default=None, choices=[1, 2, 3, 4],
                         help='Optional: assert the model scale (auto-detected otherwise)')
-    parser.add_argument('--precision', type=int, default=8,
-                        help='Decimal precision for weights (default: 8)')
+    parser.add_argument('--precision', type=int, default=None,
+                        help='Significant digits for weights (default: shortest '
+                             'representation that round-trips in float32)')
+    parser.add_argument('--legacy', action='store_true',
+                        help='Force the per-4-channel fragment emitter instead of '
+                             'packed compute passes')
+    parser.add_argument('--inline-weights', action='store_true',
+                        help='Embed weights as inline fp32 constants (ArtCNN-style) '
+                             'instead of the fp16 //!TEXTURE data block; larger file, '
+                             'exact fp32 weights')
     args = parser.parse_args()
 
     print("=" * 60)
@@ -764,6 +1521,8 @@ models) are detected automatically from the ONNX graph.
             model_name=args.name,
             precision=args.precision,
             expected_scale=args.scale,
+            legacy=args.legacy,
+            inline_weights=args.inline_weights,
         )
     except ConversionError as e:
         print(f"\nError: {e}")
