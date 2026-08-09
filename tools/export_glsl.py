@@ -11,22 +11,28 @@ supports:
 - FP16 and FP32 ONNX weights
 - LUMA (1-channel) and RGB/MAIN (3-channel) models, auto-detected
 
-Two emitters, chosen automatically:
+Two emitters:
 
-- Compute (default when applicable): one compute pass per conv layer, with
-  the feature map's ceil(C/4) vec4 groups packed spatially into a single
-  texture and the input tile staged through workgroup shared memory. This
-  follows the approach of ArtCNN (https://github.com/Artoriuz/ArtCNN, MIT)
-  and needs vo=gpu-next or vo=gpu with OpenGL 4.3+/Vulkan. Used for graphs
-  whose convs all run at input resolution with <= 64 channels (all DIS2
-  graphs, 1x DIS graphs). Weights are stored as an fp16 //!TEXTURE data
-  block (RAVU-style), ~4 hex chars per weight; intermediates are fp16 FBOs
-  anyway, so nothing is lost. --inline-weights embeds them as fp32 GLSL
-  constants instead (ArtCNN-style, ~3.5x larger file, bit-exact weights;
-  note that mpv's d3d11 backend compiles large inline shaders extremely
-  slowly). Arithmetic is fp32 by default; --fp16-math emits ArtCNN-style
-  f16 types, which are faster under Vulkan but WRONG on mpv's d3d11
-  backend (the Windows default) due to the SPIR-V -> HLSL translation.
+- Fragment (default): one pass per 4 output channels. Works everywhere mpv
+  user shaders work and is the fastest option on mpv's d3d11 backend (the
+  Windows default). Measured on a DIS2 Fast 32f/10 at 960x540 (RTX 5080
+  Laptop, shader cost above no-shader baseline): 9.9 ms/frame on d3d11,
+  6.0 ms on Vulkan.
+
+- Compute (--compute): one compute pass per conv layer, feature maps packed
+  spatially into a single texture (ArtCNN-style,
+  https://github.com/Artoriuz/ArtCNN, MIT), weights in an fp16 //!TEXTURE
+  data block staged through workgroup shared memory (RAVU-style). ~3.5x
+  smaller files (weights are 4 hex chars each instead of a decimal
+  literal), but slower under mpv: 24.1 ms on d3d11, 11.9 ms on Vulkan
+  (fp32 math), 5.6 ms on Vulkan with --fp16-math. Use only for
+  size-constrained distribution to gpu-next+Vulkan users. --fp16-math
+  produces WRONG results on d3d11 (SPIR-V -> HLSL maps float16_t to SM5
+  min16float, which FXC miscompiles). --inline-weights embeds fp32
+  constants instead of the texture; d3d11's shader compiler takes ~1
+  minute on the result, so it is mostly useful for debugging. Falls back
+  to the fragment emitter for graphs the packed layout cannot hold
+  (2x/3x/4x DIS models).
 
 - Fragment (fallback, or --legacy): one pass per 4 output channels. Works
   everywhere mpv user shaders work; needed for graphs with high-resolution
@@ -630,10 +636,16 @@ class ComputePassBuilder:
         return "\n".join(lines)
 
     @staticmethod
-    def _threads(num_in_groups: int) -> Tuple[int, int]:
-        # 12x16 matches ArtCNN and fits 8 input groups in the 32 KB minimum
-        # shared memory at the fp32 fallback; wider nets drop to 8x8.
-        return (12, 16) if num_in_groups <= 8 else (8, 8)
+    def _threads(num_in_groups: int, kh: int, kw: int,
+                 extra_shared_bytes: int = 0) -> Tuple[int, int]:
+        """Largest workgroup whose shared memory (input tile at fp32 vec4 +
+        any weight-staging buffer) fits the 32 KB d3d11 hard limit. 12x16
+        matches ArtCNN."""
+        for tw, th in ((12, 16), (12, 12), (8, 8), (4, 4)):
+            tile = num_in_groups * (th + kh - 1) * (tw + kw - 1) * 16
+            if tile + extra_shared_bytes <= 32768:
+                return tw, th
+        raise ConversionError("Conv too wide for compute shared memory")
 
     def _vec4(self, values: np.ndarray) -> str:
         return format_vec4(values, self.precision, ctor="V4")
@@ -692,7 +704,11 @@ class ComputePassBuilder:
         gw_out, gh_out = (1, 1) if is_output else out_grid
         in_tex = "HOOKED" if hooked_in else inp.name
 
-        tw, th = self._threads(num_in_groups)
+        # Packed regular convs stage one input group's weights (taps x
+        # out-groups mat4s) through shared memory per chunk.
+        staged = self.weights is not None and not depthwise and not luma_in
+        wchunk = kh * kw * num_out_groups * 4 if staged else 0
+        tw, th = self._threads(num_in_groups, kh, kw, wchunk * 16)
         compute = (tw * gw_out, th * gh_out, tw, th)
 
         binds = [in_tex]
@@ -715,8 +731,10 @@ class ComputePassBuilder:
                  "const ivec2 offset = ksize / 2;\n"
                  "const ivec2 wg_size = ivec2(gl_WorkGroupSize);\n"
                  "const ivec2 isize = wg_size + ksize - 1;\n"
-                 f"shared {elem} inp[{num_in_groups}][isize.y][isize.x];\n"
-                 "void hook() {\n"
+                 f"shared {elem} inp[{num_in_groups}][isize.y][isize.x];\n")
+        if staged:
+            code += f"shared V4 wsh[{wchunk}];\n"
+        code += ("void hook() {\n"
                  "    const uvec2 local_xy = gl_LocalInvocationID.xy;\n"
                  "    ivec2 base = ivec2(gl_WorkGroupID) * wg_size;\n"
                  "    for (uint y = local_xy.y; y < isize.y; y += wg_size.y) {\n"
@@ -741,7 +759,7 @@ class ComputePassBuilder:
         else:
             rv = [f"acc[{g}]" for g in range(num_out_groups)]
             code += self._packed_body(conv, inp, elem, depthwise, luma_in,
-                                      num_in_groups, num_out_groups)
+                                      num_in_groups, num_out_groups, tw * th)
 
         for g in range(num_out_groups):
             oc0 = g * 4
@@ -817,8 +835,16 @@ class ComputePassBuilder:
 
     def _packed_body(self, conv: ConvInfo, inp: PackedTensor, elem: str,
                      depthwise: bool, luma_in: bool,
-                     num_in_groups: int, num_out_groups: int) -> str:
-        """Weights fetched from the fp16 //!TEXTURE data block."""
+                     num_in_groups: int, num_out_groups: int,
+                     num_threads: int) -> str:
+        """Weights fetched from the fp16 //!TEXTURE data block.
+
+        Regular convs stage each input group's weight chunk through shared
+        memory: every texel is fetched once per workgroup instead of once
+        per thread, and the madd loop reads broadcast shared memory. Without
+        this the per-thread texture fetches dominate and the pass runs
+        several times slower than inline constants.
+        """
         out_ch, _, kh, kw = conv.weight.shape
         store = self.weights
         taps = kh * kw
@@ -878,14 +904,21 @@ class ComputePassBuilder:
                      f"            acc[og] += wtex({w_base} + t * {og_n} + og) * v;\n"
                      f"    }}\n")
         else:
-            code += (f"    for (int ig = 0; ig < {num_in_groups}; ig++)\n"
-                     f"        for (int t = 0; t < {taps}; t++) {{\n"
-                     f"            const V4 v = inp[ig][local_xy.y + t / {kw}][local_xy.x + t % {kw}];\n"
-                     f"            const int wb = {w_base} + ((ig * {taps} + t) * {og_n}) * 4;\n"
-                     f"            for (int og = 0; og < {og_n}; og++)\n"
-                     f"                acc[og] += M4(wtex(wb + og * 4), wtex(wb + og * 4 + 1),\n"
-                     f"                              wtex(wb + og * 4 + 2), wtex(wb + og * 4 + 3)) * v;\n"
-                     f"        }}\n")
+            chunk = taps * og_n * 4
+            code += "    const uint tid = local_xy.y * uint(wg_size.x) + local_xy.x;\n"
+            for ig in range(num_in_groups):
+                ig_base = w_base + ig * chunk
+                code += (f"    barrier();\n"
+                         f"    for (uint i = tid; i < {chunk}u; i += {num_threads}u)\n"
+                         f"        wsh[i] = wtex({ig_base} + int(i));\n"
+                         f"    barrier();\n"
+                         f"    for (int t = 0; t < {taps}; t++) {{\n"
+                         f"        const V4 v = inp[{ig}][local_xy.y + t / {kw}][local_xy.x + t % {kw}];\n"
+                         f"        const int wb = t * {og_n * 4};\n"
+                         f"        for (int og = 0; og < {og_n}; og++)\n"
+                         f"            acc[og] += M4(wsh[wb + og * 4], wsh[wb + og * 4 + 1],\n"
+                         f"                          wsh[wb + og * 4 + 2], wsh[wb + og * 4 + 3]) * v;\n"
+                         f"    }}\n")
         return code
 
     # -- final DepthToSpace pass ----------------------------------------------
@@ -1473,13 +1506,13 @@ def export_onnx_to_glsl(onnx_path: str,
                         model_name: str = "DIS",
                         precision: Optional[int] = None,
                         expected_scale: Optional[int] = None,
-                        legacy: bool = False,
+                        compute: bool = False,
                         inline_weights: bool = False,
                         fp16_math: bool = False,
                         verbose: bool = True) -> str:
     if verbose:
         print(f"Loading ONNX model: {onnx_path}")
-    if legacy:
+    if not compute:
         converter = GraphConverter(onnx_path, model_name, precision, expected_scale, verbose)
         shader = converter.convert()
     else:
@@ -1523,17 +1556,20 @@ models) are detected automatically from the ONNX graph.
     parser.add_argument('--precision', type=int, default=None,
                         help='Significant digits for weights (default: shortest '
                              'representation that round-trips in float32)')
-    parser.add_argument('--legacy', action='store_true',
-                        help='Force the per-4-channel fragment emitter instead of '
-                             'packed compute passes')
+    parser.add_argument('--compute', action='store_true',
+                        help='Emit packed compute passes with an fp16 weights '
+                             'texture: ~3.5x smaller file, but slower than the '
+                             'default fragment passes under mpv (see module '
+                             'docstring for measurements)')
     parser.add_argument('--inline-weights', action='store_true',
-                        help='Embed weights as inline fp32 constants (ArtCNN-style) '
-                             'instead of the fp16 //!TEXTURE data block; larger file, '
-                             'exact fp32 weights')
+                        help='With --compute: embed weights as inline fp32 constants '
+                             '(ArtCNN-style) instead of the fp16 //!TEXTURE data '
+                             'block; d3d11 compiles the result extremely slowly')
     parser.add_argument('--fp16-math', action='store_true',
-                        help='Use fp16 arithmetic types in compute passes. Slightly '
-                             'faster on vo=gpu-next with Vulkan, but produces WRONG '
-                             'results on the d3d11 backend (mpv Windows default)')
+                        help='With --compute: use fp16 arithmetic types. Fastest '
+                             'compute variant on vo=gpu-next with Vulkan, but '
+                             'produces WRONG results on the d3d11 backend (mpv '
+                             'Windows default)')
     args = parser.parse_args()
 
     print("=" * 60)
@@ -1547,7 +1583,7 @@ models) are detected automatically from the ONNX graph.
             model_name=args.name,
             precision=args.precision,
             expected_scale=args.scale,
-            legacy=args.legacy,
+            compute=args.compute,
             inline_weights=args.inline_weights,
             fp16_math=args.fp16_math,
         )
