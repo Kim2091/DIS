@@ -55,6 +55,7 @@ Usage:
 
 import argparse
 import math
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -81,6 +82,8 @@ def format_float(value: float, precision: Optional[int] = None) -> str:
     (what ArtCNN's shaders use); an integer emits that many significant
     digits instead, for smaller files at slightly reduced accuracy.
     """
+    if not math.isfinite(value):
+        raise ConversionError(f"non-finite weight value {value} cannot be written to GLSL")
     if precision is None:
         s = str(np.float32(value))
     else:
@@ -159,6 +162,11 @@ class ComputeUnsupported(Exception):
     """The graph cannot use the packed compute-shader emitter; the caller
     falls back to the per-4-channel fragment emitter."""
     pass
+
+
+SUPPORTED_OPS = ("Conv (stride 1, 'same' padding, groups=1 or depthwise), PRelu, Relu, "
+                 "Add, DepthToSpace, Resize (bilinear global residual on the input), "
+                 "Constant, Identity, Cast")
 
 
 def pack_grid(groups: int) -> Tuple[int, int]:
@@ -268,9 +276,11 @@ class ShaderBuilder:
                   out_textures: List[str],
                   act: Optional[Tuple[str, Optional[np.ndarray]]],
                   residual: Optional[Tensor],
-                  is_output: bool) -> None:
+                  is_output: bool,
+                  post_act: Optional[Tuple[str, Optional[np.ndarray]]] = None) -> None:
         """Emit ceil(out_ch/4) passes computing a convolution (+ fused
-        activation and residual add)."""
+        activation and residual add; post_act is an activation applied
+        after the residual add, for conv -> add -> activation graphs)."""
         out_ch, w_in_ch, kh, kw = conv.weight.shape
         pad_h, pad_w = kh // 2, kw // 2
         depthwise = conv.groups > 1
@@ -349,6 +359,8 @@ class ShaderBuilder:
                     # current position matches F.interpolate(align_corners=False)
                     # (and is an exact copy when this pass runs at 1x).
                     code += "    result += HOOKED_tex(HOOKED_pos);\n"
+
+            code += self._activation_code(post_act, oc0, oc_count)
 
             if is_output:
                 code += "    result = clamp(result, vec4(0.0), vec4(1.0));\n"
@@ -688,7 +700,8 @@ class ComputePassBuilder:
                   out_grid: Tuple[int, int],
                   act: Optional[Tuple[str, Optional[np.ndarray]]],
                   residual: Optional[PackedTensor],
-                  is_output: bool) -> None:
+                  is_output: bool,
+                  post_act: Optional[Tuple[str, Optional[np.ndarray]]] = None) -> None:
         out_ch, w_in_ch, kh, kw = conv.weight.shape
         depthwise = conv.groups > 1
         if depthwise and (conv.groups != out_ch or w_in_ch != 1 or inp.channels != out_ch):
@@ -777,6 +790,10 @@ class ComputePassBuilder:
                     dx, dy = g % rw, g // rw
                     code += (f"    {rv[g]} += V4({rt}_mul * texelFetch({rt}_raw, "
                              f"opix * ivec2({rw}, {rh}) + ivec2({dx}, {dy}), 0));\n")
+
+        for g in range(num_out_groups):
+            oc0 = g * 4
+            code += self._act(post_act, rv[g], oc0, min(4, out_ch - oc0))
 
         if is_output:
             code += self._final_store(rv[0], "ivec2(gl_GlobalInvocationID)")
@@ -1082,11 +1099,87 @@ class GraphConverter:
                 return onnx.helper.get_attribute_value(attr)
         return default
 
+    @staticmethod
+    def _node_desc(node) -> str:
+        out = node.output[0] if node.output else "?"
+        return f"'{node.name}' (output '{out}')" if node.name else f"with output '{out}'"
+
+    def _check_finite(self, values: np.ndarray, what: str, node) -> None:
+        bad = ~np.isfinite(values)
+        if bad.any():
+            raise ConversionError(
+                f"{node.op_type} {self._node_desc(node)}: {what} has {int(bad.sum())} "
+                f"non-finite value(s) (NaN or Inf) out of {values.size}. The model itself "
+                f"is broken: check the checkpoint, or re-export in fp32 if an fp16 "
+                f"export overflowed.")
+
+    def _unsupported(self, node, why: str = "") -> "ConversionError":
+        return ConversionError(
+            f"Unsupported op '{node.op_type}' in node {self._node_desc(node)}{why}. "
+            f"Supported ops: {SUPPORTED_OPS}. PixelShuffle must export as DepthToSpace "
+            f"(any opset >= 11, e.g. tools/export_onnx.py or tools/fuse_dis2.py); "
+            f"Reshape/Transpose chains from older exporters are not supported.")
+
+    def _unsupported_activation(self, node) -> "ConversionError":
+        return self._unsupported(
+            node, " (activations are only supported directly after a Conv, after a "
+                  "Conv + Add, or after a DepthToSpace, with no other consumer in between)")
+
+    def _resize_factors(self, node) -> Optional[Tuple[float, ...]]:
+        # opset 10: Resize(X, scales); opset 11+: Resize(X, roi, scales, sizes)
+        scales_name = node.input[1] if len(node.input) == 2 else (
+            node.input[2] if len(node.input) > 2 else "")
+        scales = self.weights.get(scales_name) if scales_name else None
+        if scales is not None and scales.size > 0:
+            return tuple(float(v) for v in scales.flatten())
+        sizes = self.weights.get(node.input[3]) if len(node.input) > 3 and node.input[3] else None
+        if sizes is not None and sizes.size == 4:
+            dims = self.graph.input[0].type.tensor_type.shape.dim
+            in_hw = [d.dim_value for d in dims[2:]]
+            if all(v > 0 for v in in_hw):
+                return (1.0, 1.0, float(sizes[2]) / in_hw[0], float(sizes[3]) / in_hw[1])
+        return None
+
+    def _check_resize(self, node, scale: int) -> None:
+        """The shader implements Resize as GPU bilinear sampling of HOOKED,
+        which is half-pixel bilinear at the network's scale. Reject anything
+        that would silently compute something else."""
+        mode = self._attr(node, "mode", b"nearest")
+        mode = mode.decode() if isinstance(mode, bytes) else mode
+        if mode not in ("linear", "cubic"):
+            raise ConversionError(
+                f"Resize {self._node_desc(node)}: mode '{mode}' not supported (expected linear)")
+        ctm = self._attr(node, "coordinate_transformation_mode", b"half_pixel")
+        ctm = ctm.decode() if isinstance(ctm, bytes) else ctm
+        if ctm not in ("half_pixel", "pytorch_half_pixel"):
+            raise ConversionError(
+                f"Resize {self._node_desc(node)}: coordinate_transformation_mode '{ctm}' is "
+                f"not supported. GPU bilinear sampling matches 'half_pixel' (PyTorch "
+                f"F.interpolate with align_corners=False) only.")
+        factors = self._resize_factors(node)
+        if factors is None:
+            self._log(f"  Warning: could not read the factor of Resize {self._node_desc(node)}; "
+                      f"assuming {scale}x")
+        elif (len(factors) != 4 or any(abs(f - 1.0) > 1e-6 for f in factors[:2])
+              or any(abs(f - scale) > 1e-6 for f in factors[2:])):
+            raise ConversionError(
+                f"Resize {self._node_desc(node)}: factors {factors} do not match the "
+                f"network's {scale}x scale (expected (1, 1, {scale}, {scale}))")
+        if mode == "cubic":
+            print("\n" + "!" * 72 + "\n"
+                  f"WARNING: Resize {self._node_desc(node)} is bicubic, but the shader\n"
+                  "uses GPU BILINEAR sampling for it. The output will NOT match the ONNX\n"
+                  "model. Retrain/export with a bilinear base for an exact shader.\n"
+                  + "!" * 72 + "\n", file=sys.stderr)
+
     def _conv_info(self, node) -> ConvInfo:
         weight = self.weights.get(node.input[1])
         if weight is None:
             raise ConversionError(f"Conv '{node.name}': weight is not a constant initializer")
         bias = self.weights.get(node.input[2]) if len(node.input) > 2 else None
+        self._check_finite(weight, "weight", node)
+        if bias is not None:
+            self._check_finite(bias, "bias", node)
 
         groups = self._attr(node, "group", 1)
         strides = self._attr(node, "strides", [1, 1])
@@ -1106,6 +1199,7 @@ class GraphConverter:
         s = self.weights.get(node.input[1])
         if s is None:
             raise ConversionError(f"PRelu '{node.name}': slope is not a constant initializer")
+        self._check_finite(s, "slope", node)
         return s.flatten()
 
     # -- main -------------------------------------------------------------------
@@ -1161,12 +1255,7 @@ class GraphConverter:
                 if src not in tensors or tensors[src].kind != "hooked":
                     raise ConversionError(
                         "Resize is only supported as the bilinear global residual on the input")
-                mode = self._attr(node, "mode", b"nearest")
-                mode = mode.decode() if isinstance(mode, bytes) else mode
-                if mode not in ("linear", "cubic"):
-                    raise ConversionError(f"Resize mode '{mode}' not supported (expected linear)")
-                if mode == "cubic":
-                    self._log("  Warning: cubic Resize approximated with GPU bilinear sampling")
+                self._check_resize(node, scale)
                 tensors[node.output[0]] = Tensor(kind="base", channels=in_ch, scale=scale)
                 continue
 
@@ -1213,9 +1302,22 @@ class GraphConverter:
                             consumed.add(id(nxt))
                             cur_out = nxt.output[0]
 
+                # conv -> add -> activation: activation after the residual
+                post_act = None
+                if residual is not None and act is None:
+                    nxt = self._single_consumer(cur_out)
+                    if nxt is not None and nxt.op_type == "Relu":
+                        post_act = ("relu", None)
+                        consumed.add(id(nxt))
+                        cur_out = nxt.output[0]
+                    elif nxt is not None and nxt.op_type == "PRelu":
+                        post_act = ("prelu", self._slopes(nxt))
+                        consumed.add(id(nxt))
+                        cur_out = nxt.output[0]
+
                 is_output = (cur_out == output_name)
                 out_tex = new_textures(conv.name, out_ch)
-                builder.emit_conv(conv, inp, out_tex, act, residual, is_output)
+                builder.emit_conv(conv, inp, out_tex, act, residual, is_output, post_act)
                 tensors[cur_out] = Tensor(kind="textures", channels=out_ch,
                                           scale=inp.scale, textures=out_tex)
                 continue
@@ -1280,9 +1382,9 @@ class GraphConverter:
                                                  scale=a.scale, textures=out_tex)
                 continue
 
-            raise ConversionError(
-                f"Unsupported op '{node.op_type}' ({node.name}). "
-                f"Re-export the model with tools/export_onnx.py (opset 17).")
+            if node.op_type in ("PRelu", "Relu"):
+                raise self._unsupported_activation(node)
+            raise self._unsupported(node)
 
         out_t = tensors.get(output_name)
         if out_t is None:
@@ -1380,12 +1482,7 @@ class ComputeGraphConverter(GraphConverter):
                 if src not in tensors or tensors[src].kind != "hooked":
                     raise ConversionError(
                         "Resize is only supported as the bilinear global residual on the input")
-                mode = self._attr(node, "mode", b"nearest")
-                mode = mode.decode() if isinstance(mode, bytes) else mode
-                if mode not in ("linear", "cubic"):
-                    raise ConversionError(f"Resize mode '{mode}' not supported (expected linear)")
-                if mode == "cubic":
-                    self._log("  Warning: cubic Resize approximated with GPU bilinear sampling")
+                self._check_resize(node, scale)
                 tensors[node.output[0]] = PackedTensor(kind="base", channels=in_ch, scale=scale)
                 continue
 
@@ -1426,13 +1523,19 @@ class ComputeGraphConverter(GraphConverter):
                             raise ComputeUnsupported(
                                 f"conv '{conv.name}' adds the bilinear base at high resolution")
 
+                # conv -> add -> activation: activation after the residual
+                post_act = None
+                if residual is not None and act is None:
+                    post_act, cur_out = fuse_activation(cur_out)
+
                 is_output = (cur_out == output_name)
                 if is_output and out_ch > 4:
                     raise ComputeUnsupported(f"output conv '{conv.name}' has {out_ch} channels")
 
                 out_grid = pack_grid(num_out_groups)
                 out_name = new_texture()
-                builder.emit_conv(conv, inp, out_name, out_grid, act, residual, is_output)
+                builder.emit_conv(conv, inp, out_name, out_grid, act, residual, is_output,
+                                  post_act)
                 tensors[cur_out] = PackedTensor(kind="packed", channels=out_ch,
                                                 name=out_name, grid=out_grid)
                 continue
@@ -1483,9 +1586,9 @@ class ComputeGraphConverter(GraphConverter):
                                                        scale=a.scale, name=out_name, grid=a.grid)
                 continue
 
-            raise ConversionError(
-                f"Unsupported op '{node.op_type}' ({node.name}). "
-                f"Re-export the model with tools/export_onnx.py (opset 17).")
+            if node.op_type in ("PRelu", "Relu"):
+                raise self._unsupported_activation(node)
+            raise self._unsupported(node)
 
         out_t = tensors.get(output_name)
         if out_t is None:
