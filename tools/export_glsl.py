@@ -34,15 +34,20 @@ Two emitters:
   to the fragment emitter for graphs the packed layout cannot hold
   (2x/3x/4x DIS models).
 
-- Fragment (fallback, or --legacy): one pass per 4 output channels. Works
-  everywhere mpv user shaders work; needed for graphs with high-resolution
-  feature maps (2x/3x/4x DIS models).
+Supported ONNX ops: Conv (stride 1, 'same' padding, groups=1 or depthwise),
+PRelu, Relu, Add, DepthToSpace (CRD/DCR), Resize (half-pixel bilinear global
+residual on the input; bicubic converts with a warning), Constant, Identity,
+Cast. Activations fuse after a Conv, a Conv + Add (either order) or a
+DepthToSpace. Export models with tools/fuse_dis2.py or tools/export_onnx.py;
+any opset >= 11 works as long as PixelShuffle is exported as DepthToSpace
+(Reshape/Transpose chains from older exporters are not supported).
 
-Supported ONNX ops: Conv (groups=1 or depthwise), PRelu, Relu, Add,
-DepthToSpace (CRD/DCR), Resize (bilinear global residual), Constant, Identity.
-Export models with tools/fuse_dis2.py or tools/export_onnx.py (opset 17);
-older opsets that emit Reshape/Transpose chains for PixelShuffle are not
-supported.
+Border handling: fragment passes sample with clamp-to-edge, ONNX pads with
+zeros, so the outermost pixels (up to the receptive radius) differ. Compute
+passes read outside the image with texelFetch, which is zero on d3d11 and in
+practice on NVIDIA and AMD, but undefined by the GL/Vulkan specs.
+
+Validate a generated shader against ONNX Runtime with tools/validate_glsl.py.
 
 NOTE: intermediate feature maps contain negative values, so the shader needs
 float FBOs. Use vo=gpu-next (default float16 FBOs), or vo=gpu with
