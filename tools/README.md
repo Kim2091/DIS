@@ -26,14 +26,31 @@ branches) into the plain-conv deploy form, and optionally exports ONNX.
 
 ```bash
 # Fuse to a deploy checkpoint
-python tools/fuse_dis2.py trained.safetensors fused.safetensors --model fast --scale 2
+python tools/fuse_dis2.py trained.safetensors fused.safetensors
 
 # Fuse and export ONNX (TensorRT / export_glsl.py ready)
-python tools/fuse_dis2.py trained.safetensors fused.onnx --model fast --scale 2 --fp16
+python tools/fuse_dis2.py trained.safetensors fused.onnx --fp16
 ```
 
-The fused model computes exactly the same function as the training form
-(verified to float precision) with ~4x fewer parameters.
+The input channels, feature width, number of body convs, depth multiplier
+and scale are read from the checkpoint, so any traiNNer-redux
+`dis2_fast` / `dis2_balanced` config works without flags.
+
+Arguments:
+- `--scale`, `--in-channels`, `--num-features`, `--num-convs`: optional
+  checks; the tool stops if the checkpoint does not match
+- `--out-channels`: output channels when they differ from the input
+  channels (the scale is then derived from the tail)
+- `--legacy-tail-identity`: only for checkpoints trained with this repo's
+  old `models/dis2_arch.py`, whose tail had an identity branch when the
+  feature width equalled `out_channels * scale^2` (48f at 4x RGB)
+- `--fp16`: FP16 ONNX export
+- `--opset`: ONNX opset (default 17)
+- `--model`: ignored, accepted so old command lines keep working
+
+The fused model computes the same function as the training form and as
+traiNNer-redux's own `switch_to_deploy()` (checked by
+`tests/test_fuse_dis2.py`, max difference below 1e-4).
 
 ## export_glsl.py
 

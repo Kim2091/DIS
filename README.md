@@ -37,19 +37,26 @@ converter work unchanged on the fused model.
 
 | Variant (2x) | MACs / LR pixel | Deploy params | vs DIS |
 |---------|-----------------|--------|--------|
-| `DIS2_Fast` (32f, 6 convs) | ~60K | ~60K | 3.3x fewer MACs than DIS_Fast |
-| `DIS2_Balanced` (48f, 8 convs) | ~172K | ~173K | 1.6x fewer MACs than DIS_Balanced |
+| `DIS2_Fast` (32f, 10 body convs) | ~96K | ~97K | ~2x fewer MACs than DIS_Fast |
+| `DIS2_Balanced` (32f, 16 body convs) | ~152K | ~153K | ~1.8x fewer MACs than DIS_Balanced |
 
-Measured as mpv GLSL shaders (960x540 -> 1080p): DIS2_Fast renders ~4-5x
-faster than DIS_Fast. Quality parity with DIS relies on the rep branches
-during training and needs to be confirmed with a full training run.
+These are the traiNNer-redux defaults (`num_features: 32`, `num_convs: 10`
+or `16`, `depth_multiplier: 4`). Width and depth are config options, so
+check your own model's numbers. At 1x (for example a restoration model)
+the tail is 32->3, so Fast is ~94K MACs and ~95K params.
 
 Train with `type: dis2_fast` / `type: dis2_balanced` in traiNNer-redux
-(drop `models/dis2_arch.py` into its arch folder), then fuse for release:
+(its `traiNNer/archs/dis2_arch.py` is the authoritative copy; this repo's
+`models/dis2_arch.py` is kept identical apart from the registry import),
+then fuse for release:
 
 ```bash
-python tools/fuse_dis2.py trained.safetensors fused.onnx --model fast --scale 2 --fp16
+python tools/fuse_dis2.py trained.safetensors fused.onnx --fp16
 ```
+
+The fuse tool reads the input channels, feature width, number of body
+convs, depth multiplier and scale from the checkpoint, so no model flags
+are needed.
 
 The training-form checkpoint is ~4x larger than the fused one; always ship
 the fused version.
