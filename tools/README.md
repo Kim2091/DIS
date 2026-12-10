@@ -52,6 +52,34 @@ The fused model computes the same function as the training form and as
 traiNNer-redux's own `switch_to_deploy()` (checked by
 `tests/test_fuse_dis2.py`, max difference below 1e-4).
 
+## fuse_dis3.py
+
+Fuses a trained DIS3 checkpoint into its deploy form and optionally exports
+ONNX. The input channels, feature width, body convs, unshuffle stem,
+learned base and scale are read from the checkpoint.
+
+```bash
+python tools/fuse_dis3.py trained.safetensors fused.onnx
+python tools/fuse_dis3.py trained.safetensors fused_any_size.onnx --odd-sizes
+```
+
+Arguments:
+- `--in-channels`, `--out-channels`: when the checkpoint is ambiguous or the
+  output channels differ from the input
+- `--scale`, `--num-features`, `--num-convs`: optional checks
+- `--no-long-skip`: the model was trained with `long_skip: false` (the skip
+  has no weights, so it cannot be read from the checkpoint)
+- `--odd-sizes`: ONNX with an edge pad to even size and a crop, for TensorRT
+  and ONNX Runtime. Not for `export_glsl.py`, which needs the plain graph and
+  handles odd sizes itself. No effect without the unshuffle stem.
+- `--fp16`, `--opset`: as for `fuse_dis2.py`
+
+With the unshuffle stem the deploy graph starts with one 6x6 stride-2 conv
+(the pixel-unshuffle and the first 3x3 conv folded together, exact), so it
+holds only Conv, PRelu, Add and DepthToSpace (plus Resize for the bilinear
+base at 2x and up). `tests/test_fuse_dis3.py` checks it against
+traiNNer-redux's `switch_to_deploy()` and ONNX Runtime at even and odd sizes.
+
 ## export_glsl.py
 
 Converts ONNX models to mpv-compatible GLSL shaders. Works for all DIS and
@@ -89,8 +117,14 @@ Arguments:
   and up to 8.5/255 max error against ONNX on a real frame (see
   `validate_glsl.py` below), against 0.04/255 mean, 0.34/255 max with fp32 math.
 
-Supported ONNX ops: Conv (stride 1, same padding, regular or depthwise),
-PRelu, Relu, Add, DepthToSpace, Resize (bilinear global residual only),
+DIS3 models with the unshuffle stem convert with both emitters: the stem
+and body run as half-resolution passes (`//!WIDTH HOOKED.w HOOKED.w 2 % + 2 /`,
+which is exactly ceil(W/2), so odd sizes work), and the last pass shuffles
+back to the output resolution and adds the residual. Odd sizes replicate
+the last row or column, like the model's own pad-to-even.
+
+Supported ONNX ops: Conv (stride 1, same padding, regular or depthwise; or
+the DIS3 stride-2 stem on the input), PRelu, Relu, Add, DepthToSpace, Resize (bilinear global residual only),
 Constant, Identity, Cast. Activations are fused after a Conv, a Conv + Add
 (either order) or a DepthToSpace. Anything else stops with an error that
 names the node; NaN/Inf weights and a Resize that the shader cannot
@@ -152,6 +186,10 @@ separately for the border band (the receptive radius plus one pixel, times
 the scale), where clamp-to-edge or out-of-range fetches and ONNX's zero
 padding legitimately differ. Only the interior decides PASS/FAIL.
 
+For DIS3 stem graphs the ONNX reference for an odd input size runs on the
+edge-padded even size and is cropped, as the PyTorch model does.
+
 Tests for these tools are in `tests/` (`python tests/test_fuse_dis2.py`,
+`tests/test_fuse_dis3.py`,
 `tests/test_export_glsl.py`, `tests/test_validate_glsl.py`; the GPU parts run
 when `DIS_TEST_GL_DEVICE` is set to an EGL device index).

@@ -61,6 +61,51 @@ are needed.
 The training-form checkpoint is ~4x larger than the fused one; always ship
 the fused version.
 
+## DIS3 (experimental, untrained)
+
+DIS3 keeps DIS2's rep blocks and plain deploy graph and adds switches aimed
+at faster mpv shaders and TensorRT. No DIS3 model has been trained yet; the
+presets below are the arms of a planned ablation, not recommendations.
+
+- **Pixel-unshuffle stem** (`unshuffle`): head, body and tail run at half
+  resolution on 4x the input channels, then shuffle back before the global
+  residual. Each body conv costs a quarter of a full-resolution one, and the
+  receptive field doubles. Aimed at 1x restoration.
+- **Long skip** (`long_skip`): the head output is added after the last body
+  activation. No extra MACs.
+- **Learned base** (`learned_base`, scale > 1): a conv from the input to the
+  sub-pixels, initialised to bilinear, instead of the fixed bilinear base.
+- **Fused-kernel training** (`fused_train`, on by default): each rep block
+  trains as one conv whose kernel is computed from its branches. Same
+  outputs and gradients, 2-10x faster training steps on CPU.
+
+| Preset | Layout | Scale | MACs / output pixel | Deploy params |
+|--------|--------|-------|---------------------|---------------|
+| `dis3_u24` | unshuffle, 24f, 5 body convs | 1x | 7.8K | 31K |
+| `dis3_u32` | unshuffle, 32f, 10 body convs | 1x | 24.8K | 100K |
+| `dis3_u48` | unshuffle, 48f, 10 body convs | 1x | 54.4K | 219K |
+| `dis3_u64` | unshuffle, 64f, 8 body convs | 1x | 77.2K | 310K |
+| `dis3_f32` | full res, 32f, 10 body convs (DIS2 Fast shape) | 1x | 93.9K | 95K |
+| `dis3_s` | full res, 16f, 3 body convs | 1x / 2x | 7.8K / 2.3K (9.1K per LR px) | 7.9K / 9.2K |
+| `dis3_m` | full res, 24f, 12 body convs | 2x | 16.4K (65.4K per LR px) | 66K |
+
+Train with `type: dis3_u48` etc. in traiNNer-redux (its
+`traiNNer/archs/dis3_arch.py` is the authoritative copy; `models/dis3_arch.py`
+here is identical apart from the registry import), then fuse:
+
+```bash
+python tools/fuse_dis3.py trained.safetensors fused.onnx
+python tools/export_glsl.py --onnx fused.onnx --output dis3.glsl --name DIS3
+```
+
+The deploy graph folds the unshuffle and the first conv into one 6x6
+stride-2 conv (torch would export PixelUnshuffle as a Reshape/Transpose
+chain). That ONNX needs even width and height, which 4:2:0 video always has;
+`--odd-sizes` adds a pad and crop for TensorRT or ONNX Runtime. The GLSL
+shader handles odd sizes on its own. The long skip has no weights, so the
+fuse tool assumes it is on; pass `--no-long-skip` for a model trained
+without it.
+
 ## Benchmarks
 
 **Configuration**: 2x upscale, 720p, FP16 with TensorRT, 2 streams

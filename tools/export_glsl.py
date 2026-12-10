@@ -34,13 +34,23 @@ Two emitters:
   to the fragment emitter for graphs the packed layout cannot hold
   (2x/3x/4x DIS models).
 
-Supported ONNX ops: Conv (stride 1, 'same' padding, groups=1 or depthwise),
+DIS3 graphs with the pixel-unshuffle stem (exported as one 6x6 stride-2 conv
+on the input) run their body at half resolution: those passes declare
+//!WIDTH HOOKED.w HOOKED.w 2 % + 2 / (ceil(W/2), exact for odd sizes), the
+stem and the final DepthToSpace address texels by integer coordinate, and the
+final pass shuffles back to the output resolution and adds the residual. Both
+emitters support it. Export such models with tools/fuse_dis3.py (without
+--odd-sizes: the shader handles odd sizes itself).
+
+Supported ONNX ops: Conv (stride 1, 'same' padding, groups=1 or depthwise; or the
+DIS3 stride-2 stem on the input),
 PRelu, Relu, Add, DepthToSpace (CRD/DCR), Resize (half-pixel bilinear global
 residual on the input; bicubic converts with a warning), Constant, Identity,
 Cast. Activations fuse after a Conv, a Conv + Add (either order) or a
-DepthToSpace. Export models with tools/fuse_dis2.py or tools/export_onnx.py;
-any opset >= 11 works as long as PixelShuffle is exported as DepthToSpace
-(Reshape/Transpose chains from older exporters are not supported).
+DepthToSpace. Export models with tools/fuse_dis2.py, tools/fuse_dis3.py or
+tools/export_onnx.py; any opset >= 11 works as long as PixelShuffle is
+exported as DepthToSpace (Reshape/Transpose chains from older exporters are
+not supported).
 
 Border handling: fragment passes sample with clamp-to-edge, ONNX pads with
 zeros, so the outermost pixels (up to the receptive radius) differ. Compute
@@ -62,6 +72,7 @@ import argparse
 import math
 import sys
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -147,7 +158,7 @@ class Tensor:
     """
     kind: str
     channels: int
-    scale: int  # spatial size relative to HOOKED
+    scale: int  # spatial size relative to HOOKED (Fraction(1, 2) after a stride-2 stem)
     textures: List[str] = field(default_factory=list)
 
 
@@ -157,6 +168,8 @@ class ConvInfo:
     bias: Optional[np.ndarray]    # [out_ch] or None
     groups: int
     name: str
+    stride: int = 1               # 2 only for the DIS3 stem (input -> half resolution)
+    pad: int = 0                  # leading padding of a strided conv
 
 
 class ConversionError(Exception):
@@ -169,7 +182,8 @@ class ComputeUnsupported(Exception):
     pass
 
 
-SUPPORTED_OPS = ("Conv (stride 1, 'same' padding, groups=1 or depthwise), PRelu, Relu, "
+SUPPORTED_OPS = ("Conv (stride 1, 'same' padding, groups=1 or depthwise; or stride 2 on "
+                 "the input, the DIS3 unshuffle stem), PRelu, Relu, "
                  "Add, DepthToSpace, Resize (bilinear global residual on the input), "
                  "Constant, Identity, Cast")
 
@@ -182,6 +196,16 @@ def pack_grid(groups: int) -> Tuple[int, int]:
     while groups % gh:
         gh -= 1
     return groups // gh, gh
+
+
+def half_size_expr(tex: str, axis: str) -> str:
+    """mpv RPN for ceil(size / 2): exact, so the result never depends on how
+    mpv/libplacebo rounds a fractional size (2k -> k, 2k+1 -> k+1)."""
+    return f"{tex}.{axis} {tex}.{axis} 2 % + 2 /"
+
+
+def is_half(scale) -> bool:
+    return Fraction(scale) == Fraction(1, 2)
 
 
 @dataclass
@@ -246,7 +270,13 @@ class ShaderBuilder:
             lines.append(f"//!BIND {tex}")
         if save:
             lines.append(f"//!SAVE {save}")
-        if out_scale != 1:
+        if is_half(out_scale):
+            lines.append(f"//!WIDTH {half_size_expr('HOOKED', 'w')}")
+            lines.append(f"//!HEIGHT {half_size_expr('HOOKED', 'h')}")
+        elif out_scale != 1:
+            if Fraction(out_scale).denominator != 1:
+                raise ConversionError(f"unsupported pass scale {out_scale}")
+            out_scale = int(out_scale)
             lines.append(f"//!WIDTH HOOKED.w {out_scale} *")
             lines.append(f"//!HEIGHT HOOKED.h {out_scale} *")
         lines.append("//!COMPONENTS 4")
@@ -378,6 +408,60 @@ class ShaderBuilder:
 
             self.passes.append(code)
 
+    # -- strided stem conv (DIS3) -----------------------------------------------
+
+    def emit_conv_strided(self,
+                          conv: ConvInfo,
+                          inp: Tensor,
+                          out_textures: List[str],
+                          act: Optional[Tuple[str, Optional[np.ndarray]]]) -> None:
+        """Stride-2 conv on HOOKED (the DIS3 pixel-unshuffle stem folded into
+        one 6x6 conv), writing ceil(W/2) x ceil(H/2) textures.
+
+        Taps are addressed by integer texel (2*q + offset, from gl_FragCoord):
+        normalized positions don't land on texels when W is odd. Sampling at
+        texel centres with clamp-to-edge replicates the last row/column, which
+        is what the model's pad-to-even does for odd sizes.
+        """
+        out_ch, w_in_ch, kh, kw = conv.weight.shape
+        s, p = conv.stride, conv.pad
+        if inp.kind != "hooked" or conv.groups != 1 or s != 2:
+            raise ConversionError(
+                f"Conv '{conv.name}': strided convs are only supported as a stride-2 "
+                f"conv on the input (the DIS3 stem)")
+        num_out_groups = (out_ch + 3) // 4
+        assert len(out_textures) == num_out_groups
+        luma = inp.channels == 1
+        out_scale = Fraction(inp.scale) / s
+        for g in range(num_out_groups):
+            oc0 = g * 4
+            oc1 = min(oc0 + 4, out_ch)
+            oc_count = oc1 - oc0
+            desc = f"{conv.name} ({oc_count}ch, stride {s}) {g + 1}/{num_out_groups}"
+            code = self.pass_header(desc, [], out_textures[g], out_scale)
+            code += "vec4 hook() {\n"
+            code += f"    vec2 base = vec2(ivec2(gl_FragCoord.xy) * {s}) + vec2(0.5);\n"
+            if conv.bias is not None:
+                code += f"    vec4 result = {format_vec4(conv.bias[oc0:oc1], self.precision)};\n"
+            else:
+                code += "    vec4 result = vec4(0.0);\n"
+            for ky in range(kh):
+                for kx in range(kw):
+                    w = conv.weight[oc0:oc1, :, ky, kx]
+                    if np.allclose(w, 0, atol=1e-8):
+                        continue
+                    tap = f"HOOKED_tex((base + vec2({kx - p}, {ky - p})) * HOOKED_pt)"
+                    if luma:
+                        code += (f"    result += {format_vec4(w.flatten(), self.precision)}"
+                                 f" * {tap}.x;\n")
+                    else:
+                        w_pad = np.zeros((4, 4), dtype=np.float64)
+                        w_pad[:oc_count, :w_in_ch] = w
+                        code += f"    result += {format_mat4(w_pad.T, self.precision)} * {tap};\n"
+            code += self._activation_code(act, oc0, oc_count)
+            code += "    return result;\n}\n\n"
+            self.passes.append(code)
+
     # -- pixelshuffle pass ----------------------------------------------------
 
     def emit_pixelshuffle(self,
@@ -398,6 +482,14 @@ class ShaderBuilder:
         c_out = inp.channels // (r * r)
         num_out_groups = (c_out + 3) // 4
         out_scale = inp.scale * r
+        # from a half-resolution input (DIS3 stem): address texels by integer
+        # coordinate, since normalized positions don't map 2:1 at odd sizes
+        by_texel = Fraction(inp.scale).denominator != 1
+        if by_texel:
+            out_scale = Fraction(out_scale)
+            if out_scale.denominator != 1:
+                raise ConversionError(f"DepthToSpace to a fractional scale {out_scale}")
+            out_scale = int(out_scale)
         assert len(out_textures) == num_out_groups
         if is_output and num_out_groups > 1:
             raise ConversionError("PixelShuffle output with more than 4 channels")
@@ -428,14 +520,23 @@ class ShaderBuilder:
             code = self.pass_header(desc, binds, save, out_scale)
             code += "vec4 hook() {\n"
 
-            ref = inp.textures[needed_texs[0]]
-            code += f"    vec2 f = fract({ref}_pos * {ref}_size);\n"
-            code += f"    ivec2 sp = ivec2(f * vec2({r}.0));\n"
-            code += f"    int idx = sp.y * {r} + sp.x;\n"
-            for t in needed_texs:
-                tex = inp.textures[t]
-                code += (f"    vec4 {svar[t]} = {tex}_tex((vec2(0.5) - f)"
-                         f" * {tex}_pt + {tex}_pos);\n")
+            if by_texel:
+                code += "    ivec2 o = ivec2(gl_FragCoord.xy);\n"
+                code += f"    ivec2 lr = o / {r};\n"
+                code += f"    ivec2 sp = o - lr * {r};\n"
+                code += f"    int idx = sp.y * {r} + sp.x;\n"
+                for t in needed_texs:
+                    tex = inp.textures[t]
+                    code += f"    vec4 {svar[t]} = {tex}_mul * texelFetch({tex}_raw, lr, 0);\n"
+            else:
+                ref = inp.textures[needed_texs[0]]
+                code += f"    vec2 f = fract({ref}_pos * {ref}_size);\n"
+                code += f"    ivec2 sp = ivec2(f * vec2({r}.0));\n"
+                code += f"    int idx = sp.y * {r} + sp.x;\n"
+                for t in needed_texs:
+                    tex = inp.textures[t]
+                    code += (f"    vec4 {svar[t]} = {tex}_tex((vec2(0.5) - f)"
+                             f" * {tex}_pt + {tex}_pos);\n")
 
             comps = "xyzw"
 
@@ -628,7 +729,7 @@ class ComputePassBuilder:
 
     def pass_header(self, desc: str, binds: List[str], save: Optional[str],
                     compute: Tuple[int, int, int, int],
-                    size_mult: Tuple[int, int]) -> str:
+                    size_mult: Tuple[int, int], half: bool = False) -> str:
         bw, bh, tw, th = compute
         lines = [f"//!DESC {self.model_name} {desc}",
                  f"//!COMPUTE {bw} {bh} {tw} {th}",
@@ -641,10 +742,16 @@ class ComputePassBuilder:
         if save:
             lines.append(f"//!SAVE {save}")
         sw, sh = size_mult
-        if sw != 1:
-            lines.append(f"//!WIDTH {self.hook}.w {sw}.0 *")
-        if sh != 1:
-            lines.append(f"//!HEIGHT {self.hook}.h {sh}.0 *")
+        if half:
+            # packed texture of a half-resolution tensor: ceil(size/2) * grid
+            for axis, m in (("WIDTH", sw), ("HEIGHT", sh)):
+                expr = half_size_expr(self.hook, axis[0].lower())
+                lines.append(f"//!{axis} {expr}" + (f" {m}.0 *" if m != 1 else ""))
+        else:
+            if sw != 1:
+                lines.append(f"//!WIDTH {self.hook}.w {sw}.0 *")
+            if sh != 1:
+                lines.append(f"//!HEIGHT {self.hook}.h {sh}.0 *")
         if save:
             lines.append("//!COMPONENTS 4")
         if self.when:
@@ -706,7 +813,8 @@ class ComputePassBuilder:
                   act: Optional[Tuple[str, Optional[np.ndarray]]],
                   residual: Optional[PackedTensor],
                   is_output: bool,
-                  post_act: Optional[Tuple[str, Optional[np.ndarray]]] = None) -> None:
+                  post_act: Optional[Tuple[str, Optional[np.ndarray]]] = None,
+                  half: bool = False) -> None:
         out_ch, w_in_ch, kh, kw = conv.weight.shape
         depthwise = conv.groups > 1
         if depthwise and (conv.groups != out_ch or w_in_ch != 1 or inp.channels != out_ch):
@@ -738,7 +846,7 @@ class ComputePassBuilder:
         desc = f"{conv.name} ({out_ch}ch)"
         save = None if is_output else out_name
         size_mult = (1, 1) if is_output and self.scale == 1 else (gw_out, gh_out)
-        code = self.pass_header(desc, binds, save, compute, size_mult)
+        code = self.pass_header(desc, binds, save, compute, size_mult, half=half)
         code += self.prelude
         if self.weights is not None:
             code += self.weights.index_macro()
@@ -943,6 +1051,85 @@ class ComputePassBuilder:
                          f"    }}\n")
         return code
 
+    # -- strided stem conv (DIS3) ---------------------------------------------
+
+    def emit_conv_strided(self,
+                          conv: ConvInfo,
+                          inp: PackedTensor,
+                          out_name: str,
+                          out_grid: Tuple[int, int],
+                          act: Optional[Tuple[str, Optional[np.ndarray]]]) -> None:
+        """Stride-2 conv on HOOKED (the DIS3 unshuffle stem as one 6x6 conv)
+        into a packed half-resolution texture. Weights are always inline
+        constants here (one pass, 3 or 1 input channels). HOOKED reads are
+        clamped to the image, i.e. edge replication, which matches the
+        model's pad-to-even for odd sizes (and the fragment emitter)."""
+        out_ch, w_in_ch, kh, kw = conv.weight.shape
+        s, p = conv.stride, conv.pad
+        if inp.kind != "hooked" or conv.groups != 1 or s != 2:
+            raise ConversionError(
+                f"Conv '{conv.name}': strided convs are only supported as a stride-2 "
+                f"conv on the input (the DIS3 stem)")
+        luma_in = inp.channels == 1
+        elem = "F" if luma_in else "V4"
+        num_out_groups = (out_ch + 3) // 4
+        gw_out, gh_out = out_grid
+        tw, th = 12, 16
+        compute = (tw * gw_out, th * gh_out, tw, th)
+        code = self.pass_header(f"{conv.name} ({out_ch}ch, stride {s})", ["HOOKED"], out_name,
+                                compute, (gw_out, gh_out), half=True)
+        code += self.prelude + "\n"
+        code += (f"const ivec2 ksize = ivec2({kw}, {kh});\n"
+                 "const ivec2 wg_size = ivec2(gl_WorkGroupSize);\n"
+                 f"const ivec2 isize = wg_size * {s} + ksize - {s};\n"
+                 f"shared {elem} inp[isize.y][isize.x];\n"
+                 "void hook() {\n"
+                 "    const uvec2 local_xy = gl_LocalInvocationID.xy;\n"
+                 f"    const ivec2 base = ivec2(gl_WorkGroupID) * wg_size * {s} - {p};\n"
+                 "    const ivec2 last = ivec2(HOOKED_size) - 1;\n"
+                 "    for (uint y = local_xy.y; y < isize.y; y += wg_size.y) {\n"
+                 "        for (uint x = local_xy.x; x < isize.x; x += wg_size.x) {\n"
+                 "            const ivec2 c = clamp(base + ivec2(x, y), ivec2(0), last);\n")
+        fetch = "HOOKED_mul * texelFetch(HOOKED_raw, c, 0)"
+        if luma_in:
+            code += f"            inp[y][x] = F(({fetch}).x);\n"
+        else:
+            code += f"            inp[y][x] = V4({fetch});\n"
+        code += ("        }\n"
+                 "    }\n"
+                 "\n"
+                 "    barrier();\n")
+        for g in range(num_out_groups):
+            oc0, oc1 = g * 4, min(g * 4 + 4, out_ch)
+            bias = conv.bias[oc0:oc1] if conv.bias is not None else np.zeros(oc1 - oc0)
+            code += f"    V4 result{g} = {self._vec4(bias)};\n"
+        for ky in range(kh):
+            for kx in range(kw):
+                name = f"inp_{kx}_{ky}"
+                code += (f"    const {elem} {name} = "
+                         f"inp[local_xy.y * {s} + {ky}][local_xy.x * {s} + {kx}];\n")
+                for og in range(num_out_groups):
+                    oc0, oc1 = og * 4, min(og * 4 + 4, out_ch)
+                    w = conv.weight[oc0:oc1, :, ky, kx]
+                    if np.allclose(w, 0, atol=1e-8):
+                        continue
+                    if luma_in:
+                        code += f"    result{og} += {self._vec4(w.flatten())} * {name};\n"
+                    else:
+                        w_pad = np.zeros((4, 4), dtype=np.float64)
+                        w_pad[:oc1 - oc0, :w_in_ch] = w
+                        code += f"    result{og} += {self._mat4(w_pad.T)} * {name};\n"
+        for g in range(num_out_groups):
+            code += self._act(act, f"result{g}", g * 4, min(4, out_ch - g * 4))
+        code += (f"    const ivec2 output_base = ivec2(gl_GlobalInvocationID)"
+                 f" * ivec2({gw_out}, {gh_out});\n")
+        for g in range(num_out_groups):
+            dx, dy = g % gw_out, g // gw_out
+            code += (f"    imageStore(out_image, output_base + ivec2({dx}, {dy}), "
+                     f"vec4(result{g}));\n")
+        code += "}\n\n"
+        self.passes.append(code)
+
     # -- final DepthToSpace pass ----------------------------------------------
 
     def emit_dts_output(self,
@@ -956,9 +1143,14 @@ class ComputePassBuilder:
         c_out = inp.channels // (r * r)
         gw, gh = inp.grid
         tw, th = 12, 16
+        # output size relative to HOOKED: r, or r/2 after a DIS3 stem
+        out_scale = Fraction(inp.scale) * r
+        if out_scale.denominator != 1:
+            raise ComputeUnsupported(f"DepthToSpace to a fractional scale {out_scale}")
+        out_scale = int(out_scale)
         binds = [inp.name] + (["HOOKED"] if residual_base else [])
         code = self.pass_header(f"DepthToSpace {r}x", binds, None,
-                                (tw, th, tw, th), (r, r))
+                                (tw, th, tw, th), (out_scale, out_scale))
         code += ("void hook() {\n"
                  "    ivec2 o = ivec2(gl_GlobalInvocationID);\n"
                  f"    ivec2 lr = o / {r};\n"
@@ -987,7 +1179,7 @@ class ComputePassBuilder:
                 code += (f"    result = max(result, vec4(0.0)) + "
                          f"{format_vec4(s[:c_out], self.precision)} * min(result, vec4(0.0));\n")
         if residual_base:
-            code += f"    result += HOOKED_tex((vec2(o) + 0.5) * HOOKED_pt / {r}.0);\n"
+            code += f"    result += HOOKED_tex((vec2(o) + 0.5) * HOOKED_pt / {out_scale}.0);\n"
         code += self._final_store("result", "o")
         code += "}\n\n"
         self.passes.append(code)
@@ -1090,6 +1282,9 @@ class GraphConverter:
         return ch
 
     def _detect_scale(self) -> int:
+        if any(node.op_type == "Conv" and list(self._attr(node, "strides", [1, 1])) != [1, 1]
+               for node in self.graph.node):
+            return self._propagate_scale()
         scale = 1
         for node in self.graph.node:
             if node.op_type == "DepthToSpace":
@@ -1097,6 +1292,39 @@ class GraphConverter:
                     if attr.name == "blocksize":
                         scale *= attr.i
         return scale
+
+    def _propagate_scale(self) -> int:
+        """Output scale of a graph with a strided conv (DIS3 stem): follow each
+        tensor's size relative to the input, since DepthToSpace block sizes no
+        longer multiply to the network scale (stride 2, then DepthToSpace 2*r)."""
+        scales: Dict[str, Fraction] = {self.graph.input[0].name: Fraction(1)}
+        for node in self.graph.node:
+            if node.op_type == "Constant" or not node.output:
+                continue
+            known = [scales[i] for i in node.input if i in scales]
+            if not known:
+                continue
+            if node.op_type == "Conv":
+                strides = self._attr(node, "strides", [1, 1])
+                if strides[0] != strides[1]:
+                    raise ConversionError(f"Conv {self._node_desc(node)}: unequal strides")
+                out = known[0] / int(strides[0])
+            elif node.op_type == "DepthToSpace":
+                out = known[0] * int(self._attr(node, "blocksize"))
+            elif node.op_type == "Resize":
+                factors = self._resize_factors(node)
+                if factors is None or len(factors) != 4:
+                    continue  # the Add it feeds takes its scale from the other side
+                out = known[0] * Fraction(factors[2]).limit_denominator(64)
+            else:
+                out = known[0]
+            for o in node.output:
+                scales[o] = out
+        out_scale = scales.get(self.graph.output[0].name)
+        if out_scale is None or out_scale.denominator != 1 or out_scale < 1:
+            raise ConversionError(f"Could not determine an integer network scale "
+                                  f"(found {out_scale})")
+        return int(out_scale)
 
     def _attr(self, node, name, default=None):
         for attr in node.attribute:
@@ -1192,8 +1420,23 @@ class GraphConverter:
         pads = self._attr(node, "pads", [0, 0, 0, 0])
         kh, kw = weight.shape[2], weight.shape[3]
 
-        if list(strides) != [1, 1] or list(dilations) != [1, 1]:
-            raise ConversionError(f"Conv '{node.name}': only stride 1 / dilation 1 supported")
+        if list(dilations) != [1, 1]:
+            raise ConversionError(f"Conv '{node.name}': only dilation 1 supported")
+        if list(strides) == [2, 2]:
+            # DIS3 stem: pixel-unshuffle(2) + 3x3 conv folded into a 6x6
+            # stride-2 conv with padding 2. Any kernel 2*pad+2 gives H/2
+            # outputs for even H, like the unshuffled 'same' conv.
+            if (kh != kw or groups != 1 or list(pads) != [pads[0]] * 4
+                    or kh != 2 * pads[0] + 2):
+                raise ConversionError(
+                    f"Conv '{node.name}': stride 2 is only supported as the DIS3 stem "
+                    f"(square kernel 2*pad+2, equal pads, groups=1); got kernel {kh}x{kw}, "
+                    f"pads {list(pads)}, groups {groups}")
+            return ConvInfo(weight=weight, bias=bias, groups=groups,
+                            name=sanitize(node.name) or "conv", stride=2, pad=int(pads[0]))
+        if list(strides) != [1, 1]:
+            raise ConversionError(f"Conv '{node.name}': only stride 1, or stride 2 for the "
+                                  f"DIS3 stem, is supported (strides={list(strides)})")
         if list(pads) != [kh // 2, kw // 2, kh // 2, kw // 2]:
             raise ConversionError(f"Conv '{node.name}': only 'same' padding supported (pads={pads})")
 
@@ -1274,6 +1517,23 @@ class GraphConverter:
 
                 out_ch = conv.weight.shape[0]
                 cur_out = node.output[0]
+
+                if conv.stride != 1:
+                    act = None
+                    nxt = self._single_consumer(cur_out)
+                    if nxt is not None and nxt.op_type in ("Relu", "PRelu"):
+                        act = ("relu", None) if nxt.op_type == "Relu" else (
+                            "prelu", self._slopes(nxt))
+                        consumed.add(id(nxt))
+                        cur_out = nxt.output[0]
+                    if cur_out == output_name:
+                        raise ConversionError(f"Conv '{conv.name}': a strided conv can't be the output")
+                    out_tex = new_textures(conv.name, out_ch)
+                    builder.emit_conv_strided(conv, inp, out_tex, act)
+                    tensors[cur_out] = Tensor(kind="textures", channels=out_ch,
+                                              scale=Fraction(inp.scale) / conv.stride,
+                                              textures=out_tex)
+                    continue
 
                 # Fuse a following PRelu/Relu (unless a DepthToSpace follows;
                 # DIS applies the upsampler activation after the shuffle).
@@ -1496,7 +1756,23 @@ class ComputeGraphConverter(GraphConverter):
                 inp = tensors.get(node.input[0])
                 if inp is None:
                     raise ConversionError(f"Conv '{conv.name}': input tensor not available")
-                if inp.kind == "base" or inp.scale != 1:
+                half = inp.kind == "packed" and is_half(inp.scale)
+                if conv.stride != 1:
+                    if inp.kind != "hooked":
+                        raise ConversionError(
+                            f"Conv '{conv.name}': strided convs are only supported on the input")
+                    out_ch = conv.weight.shape[0]
+                    if (out_ch + 3) // 4 > self.MAX_GROUPS:
+                        raise ComputeUnsupported(f"conv '{conv.name}' has too many outputs")
+                    act, cur_out = fuse_activation(node.output[0])
+                    out_grid = pack_grid((out_ch + 3) // 4)
+                    out_name = new_texture()
+                    builder.emit_conv_strided(conv, inp, out_name, out_grid, act)
+                    tensors[cur_out] = PackedTensor(kind="packed", channels=out_ch,
+                                                    scale=Fraction(1, conv.stride),
+                                                    name=out_name, grid=out_grid)
+                    continue
+                if inp.kind == "base" or (inp.scale != 1 and not half):
                     raise ComputeUnsupported(
                         f"conv '{conv.name}' does not run at input resolution")
 
@@ -1520,7 +1796,7 @@ class ComputeGraphConverter(GraphConverter):
                             residual = other_t
                             consumed.add(id(nxt))
                             cur_out = nxt.output[0]
-                        elif other_t.kind == "hooked":
+                        elif other_t.kind == "hooked" and not half:
                             residual = other_t
                             consumed.add(id(nxt))
                             cur_out = nxt.output[0]
@@ -1536,9 +1812,18 @@ class ComputeGraphConverter(GraphConverter):
                 is_output = (cur_out == output_name)
                 if is_output and out_ch > 4:
                     raise ComputeUnsupported(f"output conv '{conv.name}' has {out_ch} channels")
+                if is_output and half:
+                    raise ComputeUnsupported(f"output conv '{conv.name}' is at half resolution")
 
                 out_grid = pack_grid(num_out_groups)
                 out_name = new_texture()
+                if half:
+                    builder.emit_conv(conv, inp, out_name, out_grid, act, residual, is_output,
+                                      post_act, half=True)
+                    tensors[cur_out] = PackedTensor(kind="packed", channels=out_ch,
+                                                    scale=inp.scale, name=out_name,
+                                                    grid=out_grid)
+                    continue
                 builder.emit_conv(conv, inp, out_name, out_grid, act, residual, is_output,
                                   post_act)
                 tensors[cur_out] = PackedTensor(kind="packed", channels=out_ch,
@@ -1583,7 +1868,7 @@ class ComputeGraphConverter(GraphConverter):
                 if a is None or b is None:
                     raise ConversionError(f"Add '{node.name}': inputs not available")
                 if (a.kind != "packed" or b.kind != "packed"
-                        or a.channels != b.channels or a.scale != b.scale):
+                        or a.channels != b.channels or a.scale != b.scale or a.scale != 1):
                     raise ComputeUnsupported(f"Add '{node.name}': unsupported operand combination")
                 out_name = new_texture()
                 builder.emit_add(a, b, out_name)
