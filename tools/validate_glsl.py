@@ -25,6 +25,10 @@ Modes:
 - --image: feed a real frame (PNG etc.) instead of uniform noise, so
   activation ranges match real content. --crop WxH+X+Y takes a part of it.
 
+DIS3 graphs with the stride-2 stem: their clean ONNX export needs even sizes,
+so for odd inputs the ONNX reference runs on the edge-padded even size and is
+cropped (what the PyTorch model does internally). Size expressions may use %.
+
 Error report: max / mean absolute difference and PSNR (on [0, 1] values)
 for the interior, and separately for the border band. The border width is
 derived from the model's receptive field (the sum of the conv kernel radii,
@@ -196,9 +200,11 @@ def eval_rpn(expr: Optional[str], hook_size: Tuple[int, int], default: int) -> i
             stack.append(float(w))
         elif tok.endswith(".h"):
             stack.append(float(h))
-        elif tok in ("*", "/", "+", "-"):
+        elif tok in ("*", "/", "+", "-", "%"):
             b, a = stack.pop(), stack.pop()
-            stack.append({"*": a * b, "/": a / b, "+": a + b, "-": a - b}[tok])
+            ops = {"*": lambda: a * b, "/": lambda: a / b, "+": lambda: a + b,
+                   "-": lambda: a - b, "%": lambda: math.fmod(a, b)}
+            stack.append(ops[tok]())
         else:
             stack.append(float(tok))
     return int(round(stack[-1]))
@@ -384,24 +390,55 @@ class ShaderRunner:
 
 def receptive_radius(onnx_path: str) -> int:
     """Sum of the conv kernel radii along the graph (an upper bound for a
-    plain stack), in input pixels."""
+    plain stack), in input pixels.
+
+    Convs behind a stride-2 stem (DIS3) run at half resolution, so their
+    radius counts twice; a strided conv counts its larger side (a 6x6 conv
+    with padding 2 reaches 3 pixels)."""
     import onnx
     from onnx import numpy_helper
     model = onnx.load(onnx_path)
     inits = {i.name: i for i in model.graph.initializer}
     radius = 0
+    stride = {model.graph.input[0].name: 1}  # input pixels per texel of a tensor
     for node in model.graph.node:
-        if node.op_type != "Conv":
-            continue
-        attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
-        kernel = attrs.get("kernel_shape")
-        if kernel is None and node.input[1] in inits:
-            kernel = numpy_helper.to_array(inits[node.input[1]]).shape[2:]
-        if kernel is None:
-            kernel = (3, 3)
-        dil = attrs.get("dilations", [1] * len(kernel))
-        radius += max((int(k) - 1) // 2 * int(d) for k, d in zip(kernel, dil))
+        known = [stride[i] for i in node.input if i in stride]
+        step = known[0] if known else 1
+        if node.op_type == "DepthToSpace":
+            step = max(1, step // int(onnx.helper.get_attribute_value(
+                next(a for a in node.attribute if a.name == "blocksize"))))
+        if node.op_type == "Conv":
+            attrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+            kernel = attrs.get("kernel_shape")
+            if kernel is None and node.input[1] in inits:
+                kernel = numpy_helper.to_array(inits[node.input[1]]).shape[2:]
+            if kernel is None:
+                kernel = (3, 3)
+            dil = attrs.get("dilations", [1] * len(kernel))
+            strides = attrs.get("strides", [1] * len(kernel))
+            if list(strides) == [1] * len(kernel):
+                radius += max((int(k) - 1) // 2 * int(d) for k, d in zip(kernel, dil)) * step
+            else:
+                pads = attrs.get("pads", [0] * 2 * len(kernel))
+                radius += max(max(int(pd), int(k) - 1 - int(pd))
+                              for k, pd in zip(kernel, pads)) * step
+                step *= int(strides[0])
+        for o in node.output:
+            stride[o] = step
     return radius
+
+
+def needs_even_size(onnx_path: str) -> bool:
+    """True for graphs with a stride-2 stem (DIS3): their ONNX export has no
+    pad/crop, so odd sizes are compared through an edge-padded input."""
+    import onnx
+    model = onnx.load(onnx_path)
+    for node in model.graph.node:
+        if node.op_type == "Conv":
+            for a in node.attribute:
+                if a.name == "strides" and any(int(v) != 1 for v in a.ints):
+                    return True
+    return False
 
 
 def error_stats(ref: np.ndarray, got: np.ndarray) -> Dict[str, float]:
@@ -466,11 +503,18 @@ def validate(onnx_path: str, glsl_path: str, size: Tuple[int, int] = (97, 65),
 
     # ONNX reference (clamped like the shader output)
     x = img.transpose(2, 0, 1)[None]
+    padded = needs_even_size(onnx_path) and (h % 2 or w % 2)
+    if padded:
+        # the DIS3 model pads odd sizes by edge replication and crops; its
+        # clean ONNX export needs even sizes, so do the same here
+        x = np.pad(x, ((0, 0), (0, 0), (0, h % 2), (0, w % 2)), mode="edge")
     if "float16" in inp.type:
         x = x.astype(np.float16)
     ref = sess.run(None, {inp.name: x})[0][0].astype(np.float32)
     ref = np.clip(ref.transpose(1, 2, 0), 0.0, 1.0)
-    scale = ref.shape[0] // h
+    scale = ref.shape[0] // x.shape[2]
+    if padded:
+        ref = ref[:h * scale, :w * scale]
 
     hooked = np.zeros((h, w, 4), dtype=np.float32)
     hooked[..., :in_ch] = img
@@ -515,7 +559,8 @@ def validate(onnx_path: str, glsl_path: str, size: Tuple[int, int] = (97, 65),
                  "emulated": "fp16 (emulated: this driver lacks the extension)"}[runner.fp16_math_mode]
     weights_desc = "fp16 weights texture" if fp16_weights else "inline fp32 weights"
     print(f"Input: {source}, {w}x{h}; textures {fbo}, math {math_desc}, {weights_desc}; "
-          f"renderer {renderer}")
+          f"renderer {renderer}"
+          + ("; ONNX reference on the edge-padded even size, cropped" if padded else ""))
     print(f"  interior {ref.shape[1] - 2 * c}x{ref.shape[0] - 2 * c}: {_fmt(interior)}")
     print(f"  border band {c} px (receptive radius {radius} x scale {scale}, plus margin): "
           f"{_fmt(border)}  [not checked]")
